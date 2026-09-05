@@ -6,7 +6,11 @@
 // root-password use PUT; PTR needs the IPv4 address ID; metrics needs
 // date_from/date_to). Bearer auth; retries on 429/5xx. Only network seam.
 
-const DEFAULT_BASE = 'https://developers.hostinger.com';
+const { OPERATIONS, findOperation, SPEC_VERSION, BASE_URL } = require('./api-catalog');
+
+const DEFAULT_BASE = BASE_URL;
+// Page size asked for wherever the API accepts `per_page` (its documented max).
+const PAGE_SIZE = 100;
 
 class HError extends Error {
   constructor(message, status, method, path) {
@@ -235,18 +239,188 @@ class HostingerClient {
   async getTemplate(id) { const m = unwrapObj(await this._do('GET', `/api/vps/v1/templates/${id}`)); return { id: mapInt(m, 'id'), name: mapStr(m, 'name'), description: mapStr(m, 'description'), documentation: mapStr(m, 'documentation'), raw: m }; }
   async listDataCenters() { return extractItems(await this._do('GET', '/api/vps/v1/data-centers')).map((it) => ({ id: mapInt(it, 'id'), name: mapStr(it, 'name'), city: mapStr(it, 'city'), location: mapStr(it, 'location'), continent: mapStr(it, 'continent'), raw: it })); }
 
-  // listPaged walks ?page=N until a short page (50/page). Capped at 100 pages.
-  async _listPaged(path) {
-    const pageSize = 50, maxPages = 100;
-    let all = [];
-    for (let page = 1; page <= maxPages; page++) {
-      const sep = path.includes('?') ? '&' : '?';
-      const items = extractItems(await this._do('GET', `${path}${sep}page=${page}`));
-      all = all.concat(items);
-      if (items.length < pageSize) break;
-    }
-    return all;
+  // listPaged walks ?page=N over a literal path. The page size is never
+  // assumed — see collectPages.
+  _listPaged(path) {
+    const sep = path.includes('?') ? '&' : '?';
+    return collectPages((page) => this._do('GET', `${path}${sep}page=${page}`));
   }
+
+  // ===== catalogue-driven surface (all 373 documented operations) =====
+
+  // request runs any catalogued operation by client method name or OpenAPI
+  // operationId. `params` is one flat object: path parameters, query
+  // parameters and body fields are routed by the catalogue, so callers never
+  // have to remember which is which. The `{ path, query, body }` shape is
+  // accepted too, for the rare field that collides across sections.
+  async request(key, params) {
+    return unwrapData(await this.requestRaw(key, params));
+  }
+
+  // requestRaw is request() without envelope unwrapping — it hands back the
+  // literal response body, so callers can read `meta` (pagination) or a bare
+  // success payload.
+  async requestRaw(key, params) {
+    const op = findOperation(key);
+    if (!op) throw new HError('unknown API operation: ' + key, 0, '', '');
+    const { path, body } = buildRequest(op, params);
+    return this._do(op.method, path, body);
+  }
+
+  // listAll walks every page of a paginated operation and concatenates the
+  // items. Non-paginated operations fall back to a single request.
+  async listAll(key, params) {
+    const op = findOperation(key);
+    if (!op) throw new HError('unknown API operation: ' + key, 0, '', '');
+    if (!op.paged) return extractItems(await this.requestRaw(key, params));
+    const wantsPerPage = op.params.some((p) => p.in === 'query' && p.name === 'per_page');
+    return collectPages((page) => {
+      const args = { ...(params || {}), page };
+      if (wantsPerPage) args.per_page = PAGE_SIZE;
+      return this.requestRaw(key, args);
+    });
+  }
+}
+
+// collectPages walks a paginated endpoint to the end. The page size is a
+// property of the server, not of this client: endpoints answer with 15, 25, 50
+// or 100 items depending on the collection, and an endpoint that accepts
+// `per_page` may still clamp it. So the walk is driven by the `meta` block
+// (`total` / `per_page`) when the API sends one, and otherwise by the size of
+// the first page — never by a hard-coded guess, which would silently drop
+// everything past the assumed page boundary.
+async function collectPages(fetchPage, maxPages = 100) {
+  let all = [];
+  let observedSize = 0;
+  let prevKey = '';
+  for (let page = 1; page <= maxPages; page++) {
+    const resp = await fetchPage(page);
+    const items = extractItems(resp);
+
+    // Some endpoints are paginated in the spec but ignore `page` and keep
+    // answering with the first page. Detect the repeat, drop it, and stop —
+    // otherwise the walk would loop to the cap and duplicate every row.
+    const key = pageKey(items);
+    if (items.length && key === prevKey) break;
+    prevKey = key;
+
+    all = all.concat(items);
+    if (!items.length) break;
+
+    const meta = isObj(resp) && isObj(resp.meta) ? resp.meta : null;
+    const total = meta ? toInt(meta.total) : 0;
+    const perPage = meta ? toInt(meta.per_page) : 0;
+    if (total > 0 && all.length >= total) break;
+    if (perPage > 0) { if (items.length < perPage) break; continue; }
+    if (total > 0) continue;
+
+    if (!observedSize) observedSize = items.length;
+    if (items.length < observedSize) break;
+  }
+  return all;
+}
+
+// pageKey fingerprints a page cheaply: identifiers when the records carry any,
+// the records themselves otherwise.
+function pageKey(items) {
+  if (!items.length) return '';
+  return JSON.stringify(items.map((it) => {
+    if (!isObj(it)) return it;
+    for (const k of ['id', 'uuid', 'uid', 'name', 'domain', 'email']) if (it[k] !== undefined) return it[k];
+    return it;
+  })).slice(0, 8000);
+}
+
+function toInt(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return Math.trunc(v);
+  if (typeof v === 'string') { const n = parseInt(v, 10); return Number.isFinite(n) ? n : 0; }
+  return 0;
+}
+
+// buildRequest resolves an operation + flat params object into the concrete
+// path (with path params substituted and query string appended) and JSON body.
+// Exported for tests; throws HError when a required input is missing.
+function buildRequest(op, params) {
+  const src = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
+  const structured = isObj(src.path) || isObj(src.query) || isObj(src.body);
+  const fromPath = structured ? asObj(src.path) : src;
+  const fromQuery = structured ? asObj(src.query) : src;
+  const fromBody = structured ? asObj(src.body) : src;
+
+  const pathParams = op.params.filter((p) => p.in === 'path');
+  const queryParams = op.params.filter((p) => p.in === 'query');
+  const bodyFields = (op.body && op.body.fields) || [];
+  const claimed = new Set([...pathParams, ...queryParams].map((p) => p.name));
+
+  let path = op.path;
+  for (const p of pathParams) {
+    const v = fromPath[p.name];
+    if (v === undefined || v === null || v === '') {
+      throw new HError(`${op.name}: missing required path parameter "${p.name}"`, 0, op.method, op.path);
+    }
+    path = path.replace('{' + p.name + '}', encodeURIComponent(String(v)));
+  }
+
+  const query = [];
+  for (const p of queryParams) {
+    const v = fromQuery[p.name];
+    if (v === undefined || v === null || v === '') continue;
+    if (Array.isArray(v)) {
+      if (!v.length) continue;
+      // `explode: false` in the spec means a single comma-separated value;
+      // otherwise the parameter repeats once per item.
+      if (p.explode === false) query.push(`${encodeURIComponent(p.name)}=${encodeURIComponent(v.join(','))}`);
+      else for (const item of v) query.push(`${encodeURIComponent(p.name)}=${encodeURIComponent(String(item))}`);
+    } else query.push(`${encodeURIComponent(p.name)}=${encodeURIComponent(String(v))}`);
+  }
+  if (query.length) path += (path.includes('?') ? '&' : '?') + query.join('&');
+
+  let body;
+  if (op.body) {
+    body = {};
+    if (structured) {
+      for (const [k, v] of Object.entries(fromBody)) if (v !== undefined) body[k] = v;
+    } else {
+      // flat mode: everything that is not a path/query parameter is body. Known
+      // body fields are copied by name; unknown extras pass through so the app
+      // keeps working if the API gains a field before the spec is refreshed.
+      for (const f of bodyFields) if (fromBody[f.name] !== undefined) body[f.name] = fromBody[f.name];
+      for (const [k, v] of Object.entries(fromBody)) {
+        if (v === undefined || claimed.has(k) || k in body) continue;
+        if (bodyFields.some((f) => f.name === k)) continue;
+        body[k] = v;
+      }
+    }
+    for (const f of bodyFields) {
+      if (!f.required) continue;
+      const v = body[f.name];
+      if (v === undefined || v === null || v === '') {
+        throw new HError(`${op.name}: missing required body field "${f.name}"`, 0, op.method, op.path);
+      }
+    }
+    if (!Object.keys(body).length && !(op.body.required && bodyFields.length)) body = undefined;
+  }
+  return { path, body };
+}
+
+// unwrapData strips the `{ data: … }` envelope the API wraps most payloads in.
+function unwrapData(resp) {
+  if (isObj(resp) && 'data' in resp && (Array.isArray(resp.data) || isObj(resp.data))) return resp.data;
+  return resp;
+}
+
+// Install one method per catalogued operation. Generated names never collide
+// with the hand-written convenience methods above (they all carry a product
+// prefix: vps…, hosting…, dns…, mail…, reach…), and a collision would be a
+// generator bug, so it throws loudly rather than silently shadowing.
+for (const op of OPERATIONS) {
+  if (Object.prototype.hasOwnProperty.call(HostingerClient.prototype, op.name)) {
+    throw new Error('generated method collides with a hand-written one: ' + op.name);
+  }
+  Object.defineProperty(HostingerClient.prototype, op.name, {
+    value: function (params) { return this.request(op.name, params); },
+    writable: true, configurable: true, enumerable: false,
+  });
 }
 
 // ============================ helpers ============================
@@ -457,4 +631,7 @@ function decodeMetrics(m) {
   };
 }
 
-module.exports = { HostingerClient, HError, DEFAULT_BASE, primaryIPv4ID, normalizeFirewallRule };
+module.exports = {
+  HostingerClient, HError, DEFAULT_BASE, SPEC_VERSION, OPERATIONS,
+  primaryIPv4ID, normalizeFirewallRule, buildRequest, unwrapData, extractItems, collectPages,
+};

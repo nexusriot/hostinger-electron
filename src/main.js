@@ -3,16 +3,14 @@
 const { app, BrowserWindow, ipcMain, Menu, shell, clipboard } = require('electron');
 const path = require('path');
 const { HostingerClient } = require('./hostinger-client');
+const { OPERATIONS, SPEC_VERSION } = require('./api-catalog');
+const { OpsLog } = require('./ops-log');
 const { ConfigStore } = require('./config');
+const { webURL } = require('./links');
 
 let cfg, client, win;
 
-const opsLog = [];
-function logOp(kind, target, result) {
-  opsLog.unshift({ ts: new Date().toISOString(), kind, target, result });
-  if (opsLog.length > 200) opsLog.length = 200;
-}
-function isMutation(method) { return !/^(list|get|ping)/.test(method); }
+const opsLog = new OpsLog();
 
 function createWindow() {
   win = new BrowserWindow({
@@ -21,7 +19,18 @@ function createWindow() {
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false },
   });
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
-  if (process.argv.includes('--dev')) win.webContents.openDevTools({ mode: 'detach' });
+  // `--dev` opens devtools; either flag mirrors renderer diagnostics into the
+  // terminal, so script errors are visible even when devtools are not.
+  const dev = process.argv.includes('--dev');
+  if (dev) win.webContents.openDevTools({ mode: 'detach' });
+  if (dev || process.env.HOSTINGER_DEBUG) {
+    win.webContents.on('console-message', (_e, level, message, line, source) => {
+      process.stdout.write(`[renderer:${level}] ${source}:${line} ${message}\n`);
+    });
+    win.webContents.on('render-process-gone', (_e, details) => {
+      process.stdout.write(`[renderer] process gone: ${details.reason}\n`);
+    });
+  }
 }
 
 function buildMenu() {
@@ -54,29 +63,43 @@ app.whenReady().then(() => {
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 
+// callable() resolves a dispatched name to a client method. Only the client's
+// own API surface is reachable: no private helpers, and nothing inherited from
+// Object.prototype (`constructor`, `toString`, …), which are functions too but
+// are not part of the API.
+function callable(method) {
+  if (!client) return null;
+  if (typeof method !== 'string' || !method || method.startsWith('_')) return null;
+  if (method in Object.prototype) return null;
+  const fn = client[method];
+  return typeof fn === 'function' ? fn : null;
+}
+
 // generic dispatch: window.api.call(method, ...args)
 ipcMain.handle('h:call', async (_evt, method, args) => {
   args = Array.isArray(args) ? args : [];
-  if (typeof method !== 'string' || method.startsWith('_')) return { ok: false, error: 'invalid method' };
-  const fn = client[method];
-  if (typeof fn !== 'function') return { ok: false, error: 'unknown method: ' + method };
-  const target = args.length ? String(args[0]).slice(0, 60) : '';
+  const fn = callable(method);
+  if (!fn) return { ok: false, error: 'unknown method: ' + method };
   try {
     const data = await fn.apply(client, args);
-    if (isMutation(method)) logOp(method, target, 'ok');
+    opsLog.record(method, args, 'ok');
     return { ok: true, data };
   } catch (e) {
-    if (isMutation(method)) logOp(method, target, 'ERROR: ' + e.message);
+    opsLog.record(method, args, 'ERROR: ' + e.message);
     return { ok: false, error: e.message, status: e.status };
   }
 });
+
+// The renderer builds its forms and its API console from the same catalogue
+// the client is generated from, so it never hard-codes an endpoint shape.
+ipcMain.handle('api:catalog', async () => ({ ok: true, data: { specVersion: SPEC_VERSION, operations: OPERATIONS } }));
 
 ipcMain.handle('config:get', async () => ({ ok: true, data: cfg.publicView() }));
 ipcMain.handle('config:save', async (_e, partial) => {
   try { cfg.save(partial); return { ok: true, data: cfg.publicView() }; }
   catch (e) { return { ok: false, error: e.message }; }
 });
-ipcMain.handle('ops:list', async () => ({ ok: true, data: opsLog.slice() }));
+ipcMain.handle('ops:list', async () => ({ ok: true, data: opsLog.list() }));
 
 ipcMain.handle('ssh:command', async (_e, vmID, host) => {
   const o = cfg.sshFor(vmID, host);
@@ -87,5 +110,10 @@ ipcMain.handle('ssh:command', async (_e, vmID, host) => {
   parts.push(`${o.user || 'root'}@${host}`);
   return { ok: true, data: parts.join(' ') };
 });
-ipcMain.handle('util:openExternal', async (_e, url) => { if (url) shell.openExternal(url); return { ok: true }; });
+ipcMain.handle('util:openExternal', async (_e, url) => {
+  const href = webURL(url);
+  if (!href) return { ok: false, error: 'refused: not an http(s) URL' };
+  await shell.openExternal(href);
+  return { ok: true };
+});
 ipcMain.handle('util:clipboard', async (_e, text) => { if (text) clipboard.writeText(String(text)); return { ok: true }; });

@@ -1,7 +1,7 @@
 {
   "name": "hostinger-electron",
-  "version": "0.1.0",
-  "description": "Desktop app for managing Hostinger VPS \u2014 virtual machines, snapshots, backups, metrics, firewalls, public keys, Docker projects and billing. Electron port of hostinger-tui.",
+  "version": "0.2.1",
+  "description": "Desktop app for the whole Hostinger API \u2014 VPS, hosting, WordPress, domains, DNS, email, ecommerce, Reach, agency hosting and billing. Electron port of hostinger-tui.",
   "author": "nexusriot",
   "license": "MIT",
   "homepage": "https://github.com/nexusriot/hostinger-tui",
@@ -13,6 +13,8 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",
+    "test": "node --test \"test/*.test.js\"",
+    "gen:api": "node tools/gen-api.js",
     "dist:deb": "electron-builder --linux deb",
     "dist:deb:amd64": "electron-builder --linux deb --x64",
     "dist:deb:arm64": "electron-builder --linux deb --arm64",
@@ -39,8 +41,8 @@
     },
     "linux": {
       "category": "Network",
-      "synopsis": "Hostinger VPS manager",
-      "description": "Desktop client for managing Hostinger VPS: virtual machines (power/recovery/recreate/hostname/PTR/nameservers), snapshots, backups, metrics, firewalls, public keys, Docker projects and billing.",
+      "synopsis": "Hostinger API desktop client",
+      "description": "Desktop client for the Hostinger API: VPS (power/recovery/recreate/hostname/PTR/nameservers/snapshots/backups/metrics/firewalls/Docker), hosting websites, databases, cron, PHP and Node.js apps, WordPress, domains, DNS, email, ecommerce, Reach and billing.",
       "maintainer": "nexusriot <noreply@example.com>",
       "target": [
         "deb",

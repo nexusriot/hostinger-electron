@@ -7,6 +7,8 @@
 #
 # Common targets:
 #   make install        npm install (downloads Electron + builder)
+#   make test           run the unit tests (node:test, no Electron needed)
+#   make gen-api        regenerate src/api-catalog.js + docs/API.md from the spec
 #   make run            launch the app (electron .)
 #   make dev            launch with devtools open
 #   make deb            .deb for the host arch
@@ -31,6 +33,8 @@ DIST_DIR := dist
 help:
 	@echo "hostinger-electron (v$(VERSION)) targets:"
 	@echo "  make install     - npm install"
+	@echo "  make test        - run unit tests"
+	@echo "  make gen-api     - regenerate the API catalogue + docs from spec/"
 	@echo "  make run | dev   - launch the app"
 	@echo "  make deb         - .deb for host arch -> $(DIST_DIR)/"
 	@echo "  make deb-amd64   - .deb amd64"
@@ -49,6 +53,14 @@ node_modules: package.json
 .PHONY: install
 install:
 	$(NPM) install
+
+.PHONY: test
+test:
+	$(NPM) test
+
+.PHONY: gen-api
+gen-api:
+	$(NPM) run gen:api
 
 .PHONY: run
 run: node_modules

@@ -33,6 +33,17 @@ async function apiCall(method, ...args) {
   } finally { setBusy(false); }
 }
 async function tryApi(method, ...args) { try { return await apiCall(method, ...args); } catch { return undefined; } }
+
+// quietApi is tryApi without the error toast: the dashboard asks every product
+// for a count, and a token that simply has no Reach or ecommerce plan answers
+// 403/404 for those — expected, not worth six red toasts on every visit.
+async function quietApi(method, ...args) {
+  setBusy(true);
+  try {
+    const res = await window.api.call(method, ...args);
+    return res && res.ok !== false ? res.data : undefined;
+  } catch { return undefined; } finally { setBusy(false); }
+}
 async function call(promise) {
   setBusy(true);
   try { const res = await promise; if (!res || res.ok === false) { toast('Error', (res && res.error) || 'failed', 'err'); throw new Error('failed'); } return res.data; }
@@ -45,24 +56,33 @@ function toast(title, body, kind = '') {
   setTimeout(() => { node.style.opacity = '0'; setTimeout(() => node.remove(), 250); }, kind === 'err' ? 6000 : 3200);
 }
 
-function closeModal() { clear($('#modal-root')); }
+// closeModal removes one dialog — the given one, or the topmost. Panels stack
+// (a result table can open a row detail), so closing one must not wipe the
+// dialog underneath it.
+function closeModal(node) {
+  const root = $('#modal-root');
+  const target = node && node.parentNode === root ? node : root.lastElementChild;
+  if (target) target.remove();
+}
 function confirmDialog(title, body, { okLabel = 'Confirm', danger = true } = {}) {
   return new Promise((resolve) => {
-    const done = (v) => { closeModal(); resolve(v); };
-    $('#modal-root').append(h('div', { class: 'modal-backdrop', onclick: (e) => { if (e.target.classList.contains('modal-backdrop')) done(false); } },
+    const done = (v) => { closeModal(backdrop); resolve(v); };
+    const backdrop = h('div', { class: 'modal-backdrop', onclick: (e) => { if (e.target.classList.contains('modal-backdrop')) done(false); } },
       h('div', { class: 'modal' },
         h('div', { class: 'modal-head' }, title),
         body ? h('div', { class: 'modal-body' }, h('div', {}, body)) : null,
         h('div', { class: 'modal-foot' },
           h('button', { class: 'ghost', onclick: () => done(false) }, 'Cancel'),
-          h('button', { class: danger ? 'danger' : 'primary', onclick: () => done(true) }, okLabel)))));
+          h('button', { class: danger ? 'danger' : 'primary', onclick: () => done(true) }, okLabel))));
+    $('#modal-root').append(backdrop);
   });
 }
 
 function openForm({ title, sub, fields, submitLabel = 'Save', wide = false }) {
   return new Promise((resolve) => {
     const inputs = {};
-    const done = (v) => { closeModal(); resolve(v); };
+    let backdrop = null;
+    const done = (v) => { closeModal(backdrop); resolve(v); };
     const body = h('div', { class: 'modal-body' });
     for (const f of fields) {
       let input;
@@ -97,25 +117,27 @@ function openForm({ title, sub, fields, submitLabel = 'Save', wide = false }) {
     };
     const submit = () => done(collect());
     body.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName !== 'TEXTAREA' && e.target.type !== 'checkbox') { e.preventDefault(); submit(); } });
-    $('#modal-root').append(h('div', { class: 'modal-backdrop', onclick: (e) => { if (e.target.classList.contains('modal-backdrop')) done(null); } },
+    backdrop = h('div', { class: 'modal-backdrop', onclick: (e) => { if (e.target.classList.contains('modal-backdrop')) done(null); } },
       h('div', { class: 'modal' + (wide ? ' wide' : '') },
         h('div', { class: 'modal-head' }, title, sub && h('span', { class: 'sub' }, sub)),
         body,
         h('div', { class: 'modal-foot' },
           h('button', { class: 'ghost', onclick: () => done(null) }, 'Cancel'),
-          h('button', { class: 'primary', onclick: submit }, submitLabel)))));
+          h('button', { class: 'primary', onclick: submit }, submitLabel))));
+    $('#modal-root').append(backdrop);
     const first = body.querySelector('input,textarea,select'); if (first) first.focus();
   });
 }
 
 function modalPanel(title, contentNode, { wide = true } = {}) {
   return new Promise((resolve) => {
-    const done = () => { closeModal(); resolve(); };
-    $('#modal-root').append(h('div', { class: 'modal-backdrop', onclick: (e) => { if (e.target.classList.contains('modal-backdrop')) done(); } },
+    const done = () => { closeModal(backdrop); resolve(); };
+    const backdrop = h('div', { class: 'modal-backdrop', onclick: (e) => { if (e.target.classList.contains('modal-backdrop')) done(); } },
       h('div', { class: 'modal' + (wide ? ' wide' : '') },
         h('div', { class: 'modal-head' }, title),
         h('div', { class: 'modal-body' }, contentNode),
-        h('div', { class: 'modal-foot' }, h('button', { class: 'primary', onclick: done }, 'Close')))));
+        h('div', { class: 'modal-foot' }, h('button', { class: 'primary', onclick: done }, 'Close'))));
+    $('#modal-root').append(backdrop);
   });
 }
 
@@ -172,12 +194,16 @@ function action(method, args, { confirm, okMsg, after } = {}) {
 
 /* ============================ app shell ============================ */
 const App = { cfg: null, tab: 'dashboard' };
+// The VPS tabs are hand-built (they carry the metrics charts, SSH helper and
+// action polling); every other product tab is generated from PRODUCT_TABS by
+// the catalogue-driven engine in api-ui.js.
 const TABS = [
   { id: 'dashboard', label: 'Dashboard', icon: '◧' },
   { id: 'vms', label: 'Virtual Machines', icon: '🖥' },
   { id: 'firewalls', label: 'Firewalls', icon: '🛡' },
   { id: 'pubkeys', label: 'Public Keys', icon: '🔑' },
-  { id: 'billing', label: 'Billing', icon: '💳' },
+  ...PRODUCT_TABS.map((t) => ({ id: t.id, label: t.label, icon: t.icon })),
+  { id: 'console', label: 'API Console', icon: '⌨' },
   { id: 'ops', label: 'Ops log', icon: '📜' },
 ];
 function renderSidebar() {
@@ -189,11 +215,22 @@ function switchTab(id) { App.tab = id; renderSidebar(); renderTab(); }
 function backLink(toTab) { return h('div', { class: 'back-link', onclick: () => switchTab(toTab) }, '← back'); }
 
 const VIEWS = {};
+for (const tab of PRODUCT_TABS) VIEWS[tab.id] = (view) => renderProduct(view, tab);
+
+// Renders are asynchronous, and a second one can start (tab click, Ctrl+R, a
+// mutation's refresh) while the first is still awaiting the API. Each render
+// builds into its own detached node and only swaps it in if it is still the
+// newest, so a slow render can never interleave its rows with a newer one.
+let renderToken = 0;
 async function renderTab() {
-  const view = clear($('#view'));
-  if (!App.cfg.tokenSet) view.append(tokenBanner());
+  const token = ++renderToken;
+  const stage = h('section', {});
+  if (!App.cfg.tokenSet) stage.append(tokenBanner());
   const fn = VIEWS[App.tab];
-  if (fn) { try { await fn(view); } catch (e) { view.append(h('div', { class: 'empty' }, 'Failed: ' + e.message)); } }
+  if (fn) { try { await fn(stage); } catch (e) { stage.append(h('div', { class: 'empty' }, 'Failed: ' + e.message)); } }
+  if (token !== renderToken) return;
+  const view = clear($('#view'));
+  while (stage.firstChild) view.append(stage.firstChild);
 }
 function tokenBanner() {
   return h('div', { class: 'banner' }, 'No Hostinger API token configured. ',
@@ -202,17 +239,100 @@ function tokenBanner() {
 
 /* ============================ DASHBOARD ============================ */
 VIEWS.dashboard = async function (view) {
-  crumb('Dashboard');
-  const [vms, fws, keys, subs] = await Promise.all([
-    tryApi('listVMs'), tryApi('listFirewalls'), tryApi('listPublicKeys'), tryApi('listSubscriptions'),
+  crumb('Dashboard', `Hostinger API ${Catalog.specVersion} · ${Catalog.ops.length} operations`);
+  const [vms, fws, keys, subs, sites, domains, wp, mail, stores] = await Promise.all([
+    quietApi('listVMs'), quietApi('listFirewalls'), quietApi('listPublicKeys'), quietApi('listSubscriptions'),
+    quietApi('listAll', 'hostingListWebsitesV1'), quietApi('listAll', 'domainsGetDomainListV1'),
+    quietApi('listAll', 'hostingListWordPressInstallationsV1'), quietApi('listAll', 'mailListOrdersV1'),
+    quietApi('listAll', 'ecommerceGetStoresV1'),
   ]);
   const n = (a) => (Array.isArray(a) ? a.length : '—');
   const running = Array.isArray(vms) ? vms.filter((v) => v.state === 'running').length : '—';
+  const jump = (tab, label) => h('span', { class: 'back-link', onclick: () => switchTab(tab) }, label);
   view.append(h('div', { class: 'detail' },
-    infoCard('Overview', [
-      ['Virtual machines', n(vms)], ['Running', running], ['Firewall groups', n(fws)],
-      ['Public keys', n(keys)], ['Subscriptions', n(subs)]])));
+    infoCard('VPS', [
+      ['Virtual machines', n(vms)], ['Running', running], ['Firewall groups', n(fws)], ['Public keys', n(keys)]]),
+    infoCard('Web', [
+      ['Websites', n(sites)], ['WordPress installations', n(wp)], ['Domains', n(domains)],
+      ['Email orders', n(mail)], ['Stores', n(stores)]]),
+    infoCard('Account', [['Subscriptions', n(subs)], ['API surface', `${Catalog.ops.length} operations across ${Catalog.byProduct.size} products`]]),
+    h('div', { class: 'card' }, h('h3', {}, 'Jump to'),
+      h('div', { class: 'action-grid' },
+        ...PRODUCT_TABS.map((t) => btn(t.label, () => switchTab(t.id))),
+        btn('API Console', () => switchTab('console'))))));
 };
+
+/* ============================ API CONSOLE ============================ */
+const ConsoleState = { q: '', product: '', method: '' };
+
+VIEWS.console = async function (view) {
+  crumb('API Console', `every documented operation · spec ${Catalog.specVersion}`);
+  const products = [...Catalog.byProduct.keys()].sort();
+  const list = h('div', {});
+
+  const draw = () => {
+    clear(list);
+    const q = ConsoleState.q.trim().toLowerCase();
+    const rows = Catalog.ops.filter((o) => {
+      if (ConsoleState.product && o.product !== ConsoleState.product) return false;
+      if (ConsoleState.method && o.method !== ConsoleState.method) return false;
+      if (!q) return true;
+      return (o.name + ' ' + o.opId + ' ' + o.path + ' ' + o.summary + ' ' + o.tag).toLowerCase().includes(q);
+    });
+    list.append(table(rows, [
+      { label: 'Verb', cls: 'mono', render: (o) => h('span', { class: 'verb ' + o.method.toLowerCase() }, o.method) },
+      { key: 'tag', label: 'Product' },
+      { label: 'Operation', render: (o) => h('div', {}, h('div', {}, o.summary + (o.deprecated ? ' (deprecated)' : '')), h('div', { class: 'help mono' }, o.name)) },
+      { label: 'Endpoint', cls: 'mono', render: (o) => pathCell(o.path) },
+      { label: '', cls: 'actions', render: (o) => h('div', { class: 'action-grid' },
+        h('button', { class: o.method === 'DELETE' ? 'sm danger' : 'sm', onclick: () => runOperation(o.name) }, 'Run'),
+        h('button', { class: 'sm', onclick: () => modalPanel(o.summary, operationDocNode(o)) }, 'Docs')) },
+    ], { empty: 'No operation matches that filter.' }));
+    list.append(h('div', { class: 'toolbar' }, h('span', { class: 'hint' }, `${rows.length} of ${Catalog.ops.length} operations`)));
+  };
+
+  const search = h('input', { type: 'search', placeholder: 'Search name, path, summary…', value: ConsoleState.q });
+  search.addEventListener('input', () => { ConsoleState.q = search.value; draw(); });
+  const prodSel = h('select', { onchange: () => { ConsoleState.product = prodSel.value; draw(); } },
+    h('option', { value: '' }, 'All products'), ...products.map((p) => h('option', { value: p, selected: p === ConsoleState.product }, p)));
+  const methSel = h('select', { onchange: () => { ConsoleState.method = methSel.value; draw(); } },
+    h('option', { value: '' }, 'All verbs'), ...['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => h('option', { value: m, selected: m === ConsoleState.method }, m)));
+
+  view.append(h('div', { class: 'toolbar' }, search, prodSel, methSel, h('span', { class: 'spacer' }),
+    h('span', { class: 'hint' }, 'Runs against your real account — read-only verbs are safe to explore.')));
+  view.append(list);
+  draw();
+};
+
+// operationDocNode renders the catalogue entry for one operation: what it does,
+// what it takes, and the exact call the client will make.
+function operationDocNode(o) {
+  const params = o.params.filter((p) => p.in === 'path' || p.in === 'query');
+  const body = (o.body && o.body.fields) || [];
+  const rows = [...params.map((p) => ({ ...p, where: p.in })), ...body.map((f) => ({ ...f, where: 'body' }))];
+  return h('div', { class: 'detail' },
+    infoCard(o.summary, [
+      ['Endpoint', `${o.method} ${o.path}`], ['Client method', o.name], ['operationId', o.opId],
+      ['Product', o.tag], ['Returns', o.returns], ['Paginated', o.paged ? 'yes (page)' : 'no'],
+      ['Deprecated', o.deprecated ? 'yes' : 'no'], ['Description', o.description || '—']]),
+    h('div', { class: 'card' }, h('h3', {}, 'Parameters'),
+      table(rows, [
+        { key: 'name', label: 'Name', cls: 'mono' }, { key: 'where', label: 'In' }, { key: 'type', label: 'Type' },
+        { label: 'Required', render: (f) => (f.required ? 'yes' : '—') },
+        { label: 'Notes', render: (f) => [f.description, f.enum ? 'one of: ' + f.enum.join(', ') : ''].filter(Boolean).join(' — ') },
+      ], { empty: 'Takes no parameters.' })),
+    h('div', { class: 'card' }, h('h3', {}, 'Call'),
+      h('pre', { class: 'rawjson' }, `await window.api.call('${o.name}', ${JSON.stringify(exampleCall(o), null, 2)});`)));
+}
+
+function exampleCall(o) {
+  const out = {};
+  for (const f of [...o.params, ...((o.body && o.body.fields) || [])]) {
+    if (!f.required) continue;
+    out[f.name] = f.example !== undefined ? f.example : (f.type === 'integer' || f.type === 'number' ? 0 : '');
+  }
+  return out;
+}
 
 /* ============================ VIRTUAL MACHINES ============================ */
 VIEWS.vms = (view) => {
@@ -425,23 +545,6 @@ VIEWS.pubkeys = async function (view) {
   ], { empty: 'No public keys.' }));
 };
 
-/* ============================ BILLING ============================ */
-VIEWS.billing = async function (view) {
-  crumb('Billing');
-  view.append(h('div', { class: 'toolbar' }, h('button', { class: 'sm', onclick: async () => { const pms = (await tryApi('listPaymentMethods')) || []; modalPanel('Payment methods', table(pms, [{ key: 'name', label: 'Name' }, { key: 'paymentMethod', label: 'Type' }, { key: 'identifier', label: 'Identifier', cls: 'mono' }, { label: 'Default', render: (r) => (r.isDefault ? 'yes' : '—') }, { label: 'Expired', render: (r) => (r.isExpired ? 'yes' : '—') }], { empty: 'No payment methods.' })); } }, 'Payment methods')));
-  const rows = await apiCall('listSubscriptions');
-  view.append(table(rows, [
-    { key: 'name', label: 'Subscription' }, { label: 'Status', render: (r) => statusCell(r.status) },
-    { label: 'Renewal', cls: 'num', render: (r) => fmtMoneyCents(r.renewalPrice, r.currencyCode) },
-    { label: 'Period', render: (r) => `${r.billingPeriod} ${r.billingPeriodUnit}` },
-    { label: 'Auto-renew', render: (r) => (r.isAutoRenewed ? 'on' : 'off') },
-    { label: 'Next billing', cls: 'mono', render: (r) => fmtTime(r.nextBillingAt) },
-    { label: '', cls: 'actions', render: (r) => r.isAutoRenewed
-      ? btn('Disable renew', async () => { if (!(await confirmDialog('Disable auto-renewal?', r.name))) return; if ((await tryApi('disableAutoRenewal', r.id)) !== undefined) { toast('Auto-renew off', null, 'ok'); renderTab(); } })
-      : btn('Enable renew', async () => { if ((await tryApi('enableAutoRenewal', r.id)) !== undefined) { toast('Auto-renew on', null, 'ok'); renderTab(); } }) },
-  ], { empty: 'No subscriptions.' }));
-};
-
 /* ============================ OPS LOG ============================ */
 VIEWS.ops = async function (view) {
   crumb('Ops log', 'session-local · last 200');
@@ -477,6 +580,13 @@ async function openSettings() {
 /* ============================ boot ============================ */
 async function boot() {
   App.cfg = await call(window.api.config.get());
+  try {
+    await loadCatalog();
+  } catch (e) {
+    // Without the catalogue the product tabs cannot build their forms; keep the
+    // VPS screens usable rather than leaving a blank window.
+    toast('API catalogue unavailable', e.message, 'err');
+  }
   renderSidebar();
   await renderTab();
   $('#btn-refresh').addEventListener('click', () => renderTab());
