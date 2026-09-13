@@ -2,9 +2,9 @@
 
 Complete reference for the [Hostinger API](https://developers.hostinger.com/), generated from the
 official OpenAPI document ([`spec/openapi.json`](../spec/openapi.json), `openapi: 3.0.0`,
-spec version **1.49.0**) by [`tools/gen-api.js`](../tools/gen-api.js). Regenerate with `npm run gen:api`.
+spec version **1.51.0**) by [`tools/gen-api.js`](../tools/gen-api.js). Regenerate with `npm run gen:api`.
 
-The API exposes **373 operations** across **12 products** and **85 tags**.
+The API exposes **378 operations** across **12 products** and **85 tags**.
 **Every one of them is implemented** in [`src/hostinger-client.js`](../src/hostinger-client.js): each row below names the
 client method, callable from the renderer as `window.api.call(<method>, params)` and reachable in the UI
 from the product tab that owns it (or from the **API Console** tab, which can run any operation).
@@ -18,8 +18,8 @@ from the product tab that owns it (or from the **API Console** tab, which can ru
 | **Base URL** | `https://developers.hostinger.com` |
 | **Auth** | `Authorization: Bearer <API_TOKEN>` (HTTP bearer). Tokens are created at <https://hpanel.hostinger.com/profile/api>, inherit the owning user's permissions and may expire. |
 | **Content type** | Requests send `Content-Type: application/json`; `POST`/`PUT`/`PATCH` carry a JSON body. |
-| **Pagination** | Paginated lists take `page` (and often `per_page`, default 25, max 100) and answer with a `meta` block. The client's `listAll()` walks every page. |
-| **Rate limiting** | 90 requests/minute per IP. Over-limit returns `429`; responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `Retry-After`. |
+| **Pagination** | 43 operations take a `page` parameter (Agency Hosting, Ecommerce, Hosting, Mail, Reach, VPS); 31 of them also take `per_page` (default 25, max 100) and the other 12 use a fixed page size. Paginated responses carry a `meta` block (`current_page`, `per_page`, `total`) — there is no `last_page` or next link. The client's `listAll()` walks every page. |
+| **Rate limiting** | 90 requests/minute, counted per token for authenticated requests and per IP otherwise; domain availability checks are metered separately. Over-limit returns `429`; authenticated responses carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`, and a `429` adds `Retry-After`. |
 | **Errors** | Non-2xx bodies carry a human-readable `message`/`error` and a `correlation_id` — quote it in support tickets. |
 | **Async ops** | Mutating VPS calls return an **action** record (`id`, `state` = `pending`/`completed`/`failed`). Poll `GET /api/vps/v1/virtual-machines/{id}/actions/{actionId}` until terminal. |
 
@@ -51,9 +51,9 @@ await client.listAll('billingGetSubscriptionListV1');   // walks every page
 | [Billing](#billing) | 9 | Catalog, Orders, Payment methods, Subscriptions |
 | [DNS](#dns) | 8 | Snapshot, Zone |
 | [Domain Access Verifier](#domain-access-verifier) | 1 | Verifications |
-| [Domains](#domains) | 39 | Availability, Forwarding, Move, Portfolio, Transfer, WHOIS |
+| [Domains](#domains) | 40 | Availability, Forwarding, Move, Portfolio, Transfer, WHOIS |
 | [Ecommerce](#ecommerce) | 29 | Discounts, Miscellaneous, Orders, Payments, Product variants, Products, Sales channels, Shipping, Stores |
-| [Horizons](#horizons) | 2 | Websites |
+| [Horizons](#horizons) | 6 | Websites |
 | [Hosting](#hosting) | 57 | Cache, Cron Jobs, Databases, Datacenters, Domains, Files, NodeJS, Orders, PHP, Redirects, Websites |
 | [Mail](#mail) | 38 | Aliases, API Tokens, Autoreplies, Catchalls, Forwarders, Logs, Mailboxes, Orders, Webhooks |
 | [Reach](#reach) | 52 | Automations, Campaigns, Contact Fields, Contacts, Forms, Profiles, Segments, Tags, Templates |
@@ -860,6 +860,7 @@ await client.listAll('billingGetSubscriptionListV1');   // walks every page
 | `DELETE` | `/api/domains/v1/portfolio/{domain}/privacy-protection` | `domainsDisablePrivacyProtectionV1` | Disable privacy protection |
 | `PUT` | `/api/domains/v1/portfolio/{domain}/privacy-protection` | `domainsEnablePrivacyProtectionV1` | Enable privacy protection |
 | `GET` | `/api/domains/v1/portfolio/{domain}/renewal` | `domainsGetDomainRenewalInformationV1` | Get domain renewal information |
+| `POST` | `/api/domains/v1/portfolio/{domain}/setup` | `domainsCompleteDomainSetupV1` | Complete domain setup |
 | `GET` | `/api/domains/v1/portfolio/{domain}` | `domainsGetDomainDetailsV1` | Get domain details |
 | `POST` | `/api/domains/v1/portfolio/claim` | `domainsClaimFreeDomainV1` | Claim free domain |
 | `GET` | `/api/domains/v1/portfolio` | `domainsGetDomainListV1` | Get domain list |
@@ -922,6 +923,16 @@ await client.listAll('billingGetSubscriptionListV1');   // walks every page
 | Name | In | Type | Required | Notes |
 |---|---|---|---|---|
 | `domain` | path | `string` | **yes** | Domain name |
+
+</details>
+
+<details><summary><code>domainsCompleteDomainSetupV1</code> — parameters</summary>
+
+| Name | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `domain` | path | `string` | **yes** | Domain name |
+| `domain_contacts` | body | `json` | no | Domain contact information |
+| `additional_details` | body | `json` | no | Additional registration data, possible values depends on TLD |
 
 </details>
 
@@ -1304,7 +1315,7 @@ await client.listAll('billingGetSubscriptionListV1');   // walks every page
 |---|---|---|---|---|
 | `store_id` | path | `string` | **yes** | The ID of the store the product belongs to. |
 | `product_id` | path | `string` | **yes** | The ID of the product to attach the image to. |
-| `image_url` | body | `string` | no | Publicly reachable URL of the raster image (JPEG, PNG, GIF or WebP), maximum 15MB. The image is fetched, virus-scanned and validated by content, then stored on the CDN. SVG is not accepted. Provide e… — max length 2048 |
+| `image_url` | body | `string` | no | Publicly reachable URL of a raster image (JPEG, PNG, GIF or WebP), maximum 15MB. Fetching the image requires HTTPS on port 443 without embedded credentials. At most one redirect is allowed; its desti… — max length 2048 |
 | `object_name` | body | `string` | no | Key returned by the upload-url endpoint. Provide this instead of image_url to attach an uploaded image. — max length 1024 |
 | `is_thumbnail` | body | `boolean` | no | When true, the image becomes the product's thumbnail (primary image). When omitted, it becomes the thumbnail only if the product does not have one yet. |
 
@@ -1476,8 +1487,37 @@ await client.listAll('billingGetSubscriptionListV1');   // walks every page
 
 | Method | Endpoint | Client method | Description |
 |---|---|---|---|
+| `POST` | `/api/horizons/v1/websites/{websiteId}/clone` | `horizonsCloneWebsiteV1` | Clone website |
+| `POST` | `/api/horizons/v1/websites/{websiteId}/messages` | `horizonsEditWebsiteV1` | Edit website |
+| `POST` | `/api/horizons/v1/websites/{websiteId}/publish` | `horizonsPublishWebsiteV1` | Publish website |
 | `GET` | `/api/horizons/v1/websites/{websiteId}` | `horizonsGetWebsiteV1` | Get website |
+| `GET` | `/api/horizons/v1/websites` | `horizonsGetWebsiteListV1` | Get website list |
 | `POST` | `/api/horizons/v1/websites` | `horizonsCreateWebsiteV1` | Create website |
+
+<details><summary><code>horizonsCloneWebsiteV1</code> — parameters</summary>
+
+| Name | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `websiteId` | path | `string` | **yes** | The website ID |
+
+</details>
+
+<details><summary><code>horizonsEditWebsiteV1</code> — parameters</summary>
+
+| Name | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `websiteId` | path | `string` | **yes** | The website ID |
+| `message` | body | `json` | **yes** |  |
+
+</details>
+
+<details><summary><code>horizonsPublishWebsiteV1</code> — parameters</summary>
+
+| Name | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `websiteId` | path | `string` | **yes** | The website ID |
+
+</details>
 
 <details><summary><code>horizonsGetWebsiteV1</code> — parameters</summary>
 
@@ -4422,7 +4462,7 @@ await client.listAll('billingGetSubscriptionListV1');   // walks every page
 
 ## Coverage
 
-All **373** operations are generated onto `HostingerClient` at module load and are dispatchable
+All **378** operations are generated onto `HostingerClient` at module load and are dispatchable
 through the single IPC channel in `src/main.js`. On top of them the client keeps a set of hand-written,
 shape-tolerant convenience methods used by the VPS UI (`listVMs`, `getVM`, `getMetrics`, `listFirewalls`,
 `getSnapshot`, …) which decode the loose response shapes into stable JS objects.
@@ -4433,12 +4473,12 @@ shape-tolerant convenience methods used by the VPS UI (`listVMs`, `getVM`, `getM
 | Billing | 9 |
 | DNS | 8 |
 | Domain Access Verifier | 1 |
-| Domains | 39 |
+| Domains | 40 |
 | Ecommerce | 29 |
-| Horizons | 2 |
+| Horizons | 6 |
 | Hosting | 57 |
 | Mail | 38 |
 | Reach | 52 |
 | VPS | 64 |
 | WordPress | 38 |
-| **Total** | **373** |
+| **Total** | **378** |

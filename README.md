@@ -8,7 +8,7 @@ log of every mutating action.
 It started as an [Electron](https://www.electronjs.org/) port of
 [`hostinger-tui`](https://github.com/nexusriot/hostinger-tui) (the Go Bubble Tea
 terminal UI) and kept its hand-tuned VPS screens; the rest of the API is now
-generated from Hostinger's own OpenAPI document, so **all 373 documented
+generated from Hostinger's own OpenAPI document, so **all 378 documented
 operations across 12 products are implemented and reachable from the UI**.
 
 Full endpoint reference: [`docs/API.md`](docs/API.md).
@@ -26,15 +26,15 @@ Full endpoint reference: [`docs/API.md`](docs/API.md).
 | **VPS catalogue** | OS templates, data centers, post-install scripts, purchase & setup |
 | **Hosting** | websites, subdomains & parked domains, databases (+ remote connections, repair, phpMyAdmin), cron jobs, PHP version/options/extensions, Node.js builds & runtime (env, logs, vulnerabilities), redirects, files, cache |
 | **WordPress** | installations (install/import/detect/delete, core updates, login links), plugins, themes, maintenance mode, LiteSpeed & object cache, AI tools |
-| **Domains** | portfolio (lock, privacy, nameservers, auth code, renewal), availability & suggestions, WHOIS profiles, transfers, incoming/outgoing moves, IRTP, forwarding |
+| **Domains** | portfolio (lock, privacy, nameservers, auth code, renewal, complete setup), availability & suggestions, WHOIS profiles, transfers, incoming/outgoing moves, IRTP, forwarding |
 | **DNS** | zone records (update/validate/delete/reset) and DNS snapshots per domain |
 | **Email** | mail orders, mailboxes, forwarders, aliases, auto-replies, catch-alls, webhooks (+ test & secret rotation), API tokens, five log streams |
 | **Ecommerce** | stores, products & variants, product images, orders (fulfil/cancel), discounts, sales channels, payment providers, shipping |
 | **Reach** | profiles, contacts & custom fields, segments, tags, campaigns & statistics, automations, forms, templates |
 | **Agency** | agency websites, databases & users, cron jobs, domains, PHP settings, WordPress version, orders & usage metrics, file import |
-| **Horizons / Verifications** | Horizons website create & lookup; active domain-access verifications |
+| **Horizons / Verifications** | Horizons websites — list, create, edit by follow-up message, publish, clone; active domain-access verifications |
 | **Billing** | subscriptions (auto-renewal, renew now), payment methods (default/delete), catalog, purchase orders |
-| **API Console** | search all 373 operations, read their generated docs, and run any of them |
+| **API Console** | search all 378 operations, read their generated docs, and run any of them |
 | **Ops log** | every mutating action this session performed |
 
 Curated screens cover the paths you actually use day to day. Anything else is
@@ -77,9 +77,9 @@ and the **API Console** can run any operation in the API.
 ## Architecture
 
 ```
-spec/openapi.json       vendored Hostinger OpenAPI document (spec 1.49.0)
+spec/openapi.json       vendored Hostinger OpenAPI document (spec 1.51.0)
 tools/gen-api.js        generator: spec -> src/api-catalog.js + docs/API.md
-src/api-catalog.js      GENERATED: 373 operation descriptors (verb, path, params,
+src/api-catalog.js      GENERATED: 378 operation descriptors (verb, path, params,
                         body fields, enums, examples, pagination, product/group)
 src/hostinger-client.js HostingerClient — the ONLY network seam. Transport +
                         retries + shape-tolerant VPS decoders, plus one method
@@ -157,9 +157,10 @@ hPanel → Account → API. The token inherits your account's permissions, so th
 tabs for products you don't own will simply come back empty. The per-VM
 `ssh_by_vm` overrides drive the **Copy SSH command** button on VM details.
 
-> The API allows 90 requests/minute per IP. List screens page through results,
-> so a very large account can approach that limit — the client backs off and
-> retries on `429`.
+> The API allows 90 requests/minute — counted per token for authenticated calls
+> (per IP when unauthenticated), with domain availability checks metered
+> separately. List screens page through results, so a very large account can
+> approach that limit — the client backs off and retries on `429`.
 
 ---
 
@@ -181,7 +182,7 @@ make dist         # deb + AppImage
 ```
 
 …or `./build-deb.sh [amd64|arm64|armhf]`. Install with
-`sudo apt install ./dist/hostinger-electron_0.2.1_amd64.deb`.
+`sudo apt install ./dist/hostinger-electron_0.3.0_amd64.deb`.
 
 ## License
 

@@ -262,8 +262,13 @@ function docSource() {
   L.push('| **Base URL** | `https://developers.hostinger.com` |');
   L.push('| **Auth** | `Authorization: Bearer <API_TOKEN>` (HTTP bearer). Tokens are created at <https://hpanel.hostinger.com/profile/api>, inherit the owning user\'s permissions and may expire. |');
   L.push('| **Content type** | Requests send `Content-Type: application/json`; `POST`/`PUT`/`PATCH` carry a JSON body. |');
-  L.push('| **Pagination** | Paginated lists take `page` (and often `per_page`, default 25, max 100) and answer with a `meta` block. The client\'s `listAll()` walks every page. |');
-  L.push('| **Rate limiting** | 90 requests/minute per IP. Over-limit returns `429`; responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `Retry-After`. |');
+  // The pagination row is counted from the catalogue, not written by hand, so a
+  // spec refresh that adds or removes a paginated endpoint cannot leave it stale.
+  const paged = catalog.filter((o) => o.paged);
+  const pagedProducts = [...new Set(paged.map((o) => o.product))].sort().join(', ');
+  const fixedSize = paged.filter((o) => !o.params.some((p) => p.in === 'query' && p.name === 'per_page')).length;
+  L.push(`| **Pagination** | ${paged.length} operations take a \`page\` parameter (${pagedProducts}); ${paged.length - fixedSize} of them also take \`per_page\` (default 25, max 100) and the other ${fixedSize} use a fixed page size. Paginated responses carry a \`meta\` block (\`current_page\`, \`per_page\`, \`total\`) — there is no \`last_page\` or next link. The client's \`listAll()\` walks every page. |`);
+  L.push('| **Rate limiting** | 90 requests/minute, counted per token for authenticated requests and per IP otherwise; domain availability checks are metered separately. Over-limit returns `429`; authenticated responses carry `X-RateLimit-Limit` and `X-RateLimit-Remaining`, and a `429` adds `Retry-After`. |');
   L.push('| **Errors** | Non-2xx bodies carry a human-readable `message`/`error` and a `correlation_id` — quote it in support tickets. |');
   L.push('| **Async ops** | Mutating VPS calls return an **action** record (`id`, `state` = `pending`/`completed`/`failed`). Poll `GET /api/vps/v1/virtual-machines/{id}/actions/{actionId}` until terminal. |');
   L.push('');

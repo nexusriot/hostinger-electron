@@ -536,6 +536,23 @@ test('the product screen loads its context picker before its sections', async ()
   assert.equal(ui.contextOf('DNS').domain, 'example.com', 'the pick becomes the context');
 });
 
+test('the Horizons screen lists websites and acts on them by website_id', async () => {
+  // Horizons answers with a bare array and takes no page parameter, and its
+  // per-site operations are keyed by website_id — not the id the rest of the
+  // API uses.
+  const site = {
+    website_id: 'w-1', description: 'Coffee shop landing page', status: 'active',
+    domain: null, created_at: '2026-01-15T10:30:45Z', website_url: 'https://horizons.hostinger.com/w-1',
+  };
+  const { ui, seen } = await runnableUI({ api: () => [site] });
+  const tab = tabById('horizons');
+  const sec = tab.sections.find((s) => s.id === 'websites');
+  await ui.renderSection(collector(), tab, sec);
+  assert.deepEqual(seen.calls[0], ['listAll', 'horizonsGetWebsiteListV1', {}]);
+  assert.equal(seen.tables[0].rows.length, 1);
+  for (const r of sec.rowOps) assert.deepEqual(r.params(site), { websiteId: 'w-1' }, r.op + ' passes the website id');
+});
+
 /* -------------------------------------------------------------- wiring --- */
 
 test('the renderer loads the engine and the descriptors before itself', () => {

@@ -8,7 +8,7 @@
             "url": "https://developers.hostinger.com",
             "email": "devs@hostinger.com"
         },
-        "version": "1.49.0",
+        "version": "1.51.0",
         "x-scalar-sdk-installation": [
             {
                 "lang": "Shell",
@@ -1527,7 +1527,7 @@
                     "Billing: Orders"
                 ],
                 "summary": "Create purchase order",
-                "description": "Create a purchase order for any Hostinger product.\n\nThis unified endpoint places an order for one or more catalog items and\nworks across all Hostinger products, leveraging the existing billing\ninfrastructure. Use the [catalog endpoint](#tag/billing-catalog) to look\nup the `item_id` values available for purchase.\n\nIf no payment method is provided, your default payment method will be used automatically.\n\nThis endpoint only places the order. Product-specific provisioning\n(e.g. VPS setup or domain registration) is not performed here — once the\norder completes, use the relevant product endpoints or\n[hPanel](https://hpanel.hostinger.com/) to finalize setup.\n\nUse this endpoint to purchase any product available in the catalog.",
+                "description": "Create a purchase order for any Hostinger product.\n\nThis unified endpoint places an order for one or more catalog items and\nworks across all Hostinger products, leveraging the existing billing\ninfrastructure. Use the [catalog endpoint](#tag/billing-catalog) to look\nup the `item_id` values available for purchase.\n\nIf no payment method is provided, your default payment method will be used automatically.\n\nIf the response is `202 Accepted`, the payment is still being processed and the order will\ncomplete asynchronously once the payment is confirmed.\n\nThis endpoint only places the order. Product-specific provisioning\n(e.g. VPS setup or domain registration) is not performed here — once the\norder completes, use the relevant product endpoints or\n[hPanel](https://hpanel.hostinger.com/) to finalize setup.\n\nUse this endpoint to purchase any product available in the catalog.",
                 "operationId": "billing_createPurchaseOrderV1",
                 "requestBody": {
                     "required": true,
@@ -1546,6 +1546,16 @@
                             "application/json": {
                                 "schema": {
                                     "$ref": "#/components/schemas/Billing.V1.Order.OrderResource"
+                                }
+                            }
+                        }
+                    },
+                    "202": {
+                        "description": "Payment is being processed, the order will complete asynchronously",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Billing.V1.Order.PaymentProcessingResource"
                                 }
                             }
                         }
@@ -1754,7 +1764,7 @@
                     "Billing: Subscriptions"
                 ],
                 "summary": "Renew subscription",
-                "description": "Create a renewal order for an existing Hostinger subscription.\n\nThis endpoint places a renewal order for a single subscription, leveraging\nthe existing billing infrastructure. Use the\n[subscriptions endpoint](#tag/billing-subscriptions) to look up the\n`subscriptionId` values available for renewal.\n\nIf no payment method is provided, your default payment method will be used automatically.\n\nUse this endpoint to renew any subscription available in your account.",
+                "description": "Create a renewal order for an existing Hostinger subscription.\n\nThis endpoint places a renewal order for a single subscription, leveraging\nthe existing billing infrastructure. Use the\n[subscriptions endpoint](#tag/billing-subscriptions) to look up the\n`subscriptionId` values available for renewal.\n\nIf no payment method is provided, your default payment method will be used automatically.\n\nIf the response is `202 Accepted`, the payment is still being processed and the renewal will\ncomplete asynchronously once the payment is confirmed.\n\nUse this endpoint to renew any subscription available in your account.",
                 "operationId": "billing_renewSubscriptionV1",
                 "parameters": [
                     {
@@ -1778,6 +1788,16 @@
                             "application/json": {
                                 "schema": {
                                     "$ref": "#/components/schemas/Billing.V1.Order.OrderResource"
+                                }
+                            }
+                        }
+                    },
+                    "202": {
+                        "description": "Payment is being processed, the order will complete asynchronously",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Billing.V1.Order.PaymentProcessingResource"
                                 }
                             }
                         }
@@ -2967,7 +2987,7 @@
                     "Domains: Portfolio"
                 ],
                 "summary": "Purchase new domain",
-                "description": "Purchase and register a new domain name.\n\nIf registration fails, login to [hPanel](https://hpanel.hostinger.com/) and check domain registration status.\n\nIf no payment method is provided, your default payment method will be used automatically.\n\nIf no WHOIS information is provided, default contact information for that TLD will be used.\nBefore making request, ensure WHOIS information for desired TLD exists in your account.\n\nSome TLDs require `additional_details` to be provided and these will be validated before completing purchase.\n\nUse this endpoint to register new domains for users.",
+                "description": "Purchase and register a new domain name.\n\nIf registration fails, login to [hPanel](https://hpanel.hostinger.com/) and check domain registration status.\n\nIf no payment method is provided, your default payment method will be used automatically.\n\nIf the response is `202 Accepted`, the payment is still being processed and the domain was\n**not** registered. Once the order completes, register the domain from\n[hPanel](https://hpanel.hostinger.com/).\n\nIf no WHOIS information is provided, default contact information for that TLD will be used.\nBefore making request, ensure WHOIS information for desired TLD exists in your account.\n\nSome TLDs require `additional_details` to be provided and these will be validated before completing purchase.\n\nUse this endpoint to register new domains for users.",
                 "operationId": "domains_purchaseNewDomainV1",
                 "requestBody": {
                     "required": true,
@@ -2986,6 +3006,16 @@
                             "application/json": {
                                 "schema": {
                                     "$ref": "#/components/schemas/Billing.V1.Order.OrderResource"
+                                }
+                            }
+                        }
+                    },
+                    "202": {
+                        "description": "Payment is being processed, the order will complete asynchronously",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Billing.V1.Order.PaymentProcessingResource"
                                 }
                             }
                         }
@@ -3092,6 +3122,55 @@
                     },
                     "401": {
                         "$ref": "#/components/responses/Common.Response.UnauthorizedResponse"
+                    },
+                    "500": {
+                        "$ref": "#/components/responses/Common.Response.ErrorResponse"
+                    }
+                }
+            }
+        },
+        "/api/domains/v1/portfolio/{domain}/setup": {
+            "post": {
+                "tags": [
+                    "Domains: Portfolio"
+                ],
+                "summary": "Complete domain setup",
+                "description": "Register a domain you have already paid for but which has not been set up yet.\n\nUse this endpoint when an order completed without registering the domain, for example when\n`Purchase new domain` returned `202 Accepted` and the domain was added to your account without\nbeing registered, or when an earlier setup attempt failed. No new order is placed and no payment\nis taken: the subscription you already own is used, for the period you already paid for.\n\nA domain is left awaiting setup when the details needed to register it were missing or invalid\nas the order completed. Domains ordered elsewhere can be awaiting setup for the same reason.\nComplete the missing information, then call this endpoint. If the order itself has not completed\nyet, the domain is not on your account, wait until it appears in `Get domain list`.\n\nIf `domain_contacts` is omitted, the default WHOIS profile of that TLD is used for all four\nroles. The profile must exist and be complete for the TLD, an incomplete profile is the most\ncommon reason a domain is left awaiting setup. Create one with `Create WHOIS profile`.\n\nSome TLDs require `additional_details`. These are validated before setup, so a missing or\ninvalid value is rejected without any registration being attempted.\n\nThe domain is set up with the default nameservers and without privacy protection. Use\n`Update domain nameservers` and `Enable privacy protection` afterwards to change either.\n\nA successful response means the setup request was accepted, not that the domain is already\nregistered. Poll `Get domain list` for the outcome, the domain appears in `Get domain details`\nonly once it is registered.\n\nUse this endpoint to finish registering a domain that is awaiting setup on your account.",
+                "operationId": "domains_completeDomainSetupV1",
+                "parameters": [
+                    {
+                        "$ref": "#/components/parameters/domain"
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/Domains.V1.Portfolio.SetupRequest"
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Success empty response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Common.SuccessEmptyResource"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "$ref": "#/components/responses/Common.Response.UnprocessableContentResponse"
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Common.Response.UnauthorizedResponse"
+                    },
+                    "404": {
+                        "$ref": "#/components/responses/Common.Response.ErrorResponse"
                     },
                     "500": {
                         "$ref": "#/components/responses/Common.Response.ErrorResponse"
@@ -4549,7 +4628,7 @@
                     "Ecommerce: Products"
                 ],
                 "summary": "Upload and attach a product image",
-                "description": "Fetch a raster image (JPEG, PNG, GIF or WebP, max 15MB) from a URL and attach it to a product in a\nsingle call. The image is virus-scanned and validated by content, then stored on the CDN. Set\nis_thumbnail to make it the product's primary image.",
+                "description": "Fetch a raster image (JPEG, PNG, GIF or WebP, max 15MB) from a URL and attach it to a product in a\nsingle call. Image downloads require HTTPS on port 443 without embedded credentials. At most one redirect\nis allowed, and its destination must meet the same requirements. Private or reserved network\ndestinations, unsupported URLs and longer redirect chains are rejected. The image is virus-scanned\nand validated by content, then stored on the CDN. Set is_thumbnail to make it the product's primary image.",
                 "operationId": "ecommerce_uploadAndAttachAProductImageV1",
                 "parameters": [
                     {
@@ -4593,6 +4672,12 @@
                                 }
                             }
                         }
+                    },
+                    "400": {
+                        "$ref": "#/components/responses/Common.Response.ErrorResponse"
+                    },
+                    "502": {
+                        "$ref": "#/components/responses/Common.Response.ErrorResponse"
                     },
                     "422": {
                         "$ref": "#/components/responses/Common.Response.UnprocessableContentResponse"
@@ -5218,13 +5303,72 @@
                 }
             }
         },
+        "/api/horizons/v1/websites/{websiteId}/clone": {
+            "post": {
+                "tags": [
+                    "Horizons: Websites"
+                ],
+                "summary": "Clone website",
+                "description": "Clone a Hostinger Horizons website into a new website.\\n\nUse this tool when the user wants a copy of an existing website, for example to try out\nchanges without touching the original.\\n\nThis tool returns the ID and URL of the newly created copy.\nThe original website is left untouched.\\n\nTo edit the copy, use the `Edit website` tool with the returned website ID, or the user can\nopen the provided website URL in Hostinger Horizons interface.",
+                "operationId": "horizons_cloneWebsiteV1",
+                "parameters": [
+                    {
+                        "$ref": "#/components/parameters/website_id_path"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Success response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Horizons.V1.Websites.CreatedWebsiteResource"
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Common.Response.UnauthorizedResponse"
+                    },
+                    "500": {
+                        "$ref": "#/components/responses/Common.Response.ErrorResponse"
+                    }
+                }
+            }
+        },
         "/api/horizons/v1/websites": {
+            "get": {
+                "tags": [
+                    "Horizons: Websites"
+                ],
+                "summary": "Get website list",
+                "description": "List the Hostinger Horizons websites the user owns.\\n\nUse this tool when the user asks which websites they have, or when you need a website ID\nbefore editing, publishing or cloning a website.\\n\nEach website is returned with its ID, status, domain and the URL to open it\nin Hostinger Horizons interface.\\n\nThe complete list of websites is returned in a single response - it is not paginated.",
+                "operationId": "horizons_getWebsiteListV1",
+                "responses": {
+                    "200": {
+                        "description": "Success response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Horizons.V1.Websites.WebsiteCollection"
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Common.Response.UnauthorizedResponse"
+                    },
+                    "500": {
+                        "$ref": "#/components/responses/Common.Response.ErrorResponse"
+                    }
+                }
+            },
             "post": {
                 "tags": [
                     "Horizons: Websites"
                 ],
                 "summary": "Create website",
-                "description": "Create new Hostinger Horizons website from the given message.\\n\nUse this tool when user asks you to create a website, landing page, blog\nor any other type of application.\\n\nThis tool initiates the website creation process and returns a website URL and ID.\nThe generation happens asynchronously.\\n\nAfter invoking this tool, your chat reply must be EXACTLY 1 sentence summarizing\nthat Hostinger Horizons is now creating their website and it will be ready in a few minutes\nand you should provide the website URL to the user immediately\nDo not write code.\\n\\nTo edit afterwards, users must go to Hostinger Horizons interface\nin the provided website URL.\nIf the tool call fails with an error, you should provide a clear explanation of the error\nand do not generate code yourself in the chat.\n\\n\nTECHNOLOGY STACK CONSTRAINTS (STRICTLY ENFORCED):\\n\nThe environment is limited to the following technologies.\nYou MUST NOT use, suggest, or implement any technology outside this list:\\n\n\\n\n- Language: JavaScript ONLY.\n- Languages like TypeScript, Rust, Python, Java, PHP, etc., are STRICTLY PROHIBITED.\\n\n- Framework: React.\\n\n- Navigation: React Router.\\n\n- Styling: TailwindCSS.\\n\n- Components: shadcn/ui (built with @radix-ui primitives).\\n\n- Icons: Lucide React.\\n\n- Animations: Framer Motion.\\n\n\\n\nBACKEND & DATA STORAGE:\\n\n- Horizons integrated backend is the EXCLUSIVE solution for persistent data storage,\nauthentication, and database needs.\\n\n- Local databases (SQLite, MySQL, etc.) are STRICTLY PROHIBITED.\\n\n- Third-party services (Firebase, AWS Amplify) are allowed ONLY if explicitly requested by the user.\\n\n\\n\nMAPS:\\n\n- OpenStreetMap is the default provider.\\n\n- Alternative providers (Google Maps, Mapbox) are allowed ONLY if explicitly requested by the user.\\n",
+                "description": "Create new Hostinger Horizons website from the given message.\\n\nUse this tool when user asks you to create a website, landing page, blog\nor any other type of application.\\n\nThis tool initiates the website creation process and returns a website URL and ID.\nThe generation happens asynchronously.\\n\nAfter invoking this tool, your chat reply must be EXACTLY 1 sentence summarizing\nthat Hostinger Horizons is now creating their website and it will be ready in a few minutes\nand you should provide the website URL to the user immediately\nDo not write code.\\n\\nTo edit afterwards, use the `Edit website` tool with the returned\nwebsite ID, or the user can go to Hostinger Horizons interface in the provided website URL.\nIf the tool call fails with an error, you should provide a clear explanation of the error\nand do not generate code yourself in the chat.\n\\n\nTECHNOLOGY STACK CONSTRAINTS (STRICTLY ENFORCED):\\n\nThe environment is limited to the following technologies.\nYou MUST NOT use, suggest, or implement any technology outside this list:\\n\n\\n\n- Language: JavaScript ONLY.\n- Languages like TypeScript, Rust, Python, Java, PHP, etc., are STRICTLY PROHIBITED.\\n\n- Framework: React.\\n\n- Navigation: React Router.\\n\n- Styling: TailwindCSS.\\n\n- Components: shadcn/ui (built with @radix-ui primitives).\\n\n- Icons: Lucide React.\\n\n- Animations: Framer Motion.\\n\n\\n\nBACKEND & DATA STORAGE:\\n\n- Horizons integrated backend is the EXCLUSIVE solution for persistent data storage,\nauthentication, and database needs.\\n\n- Local databases (SQLite, MySQL, etc.) are STRICTLY PROHIBITED.\\n\n- Third-party services (Firebase, AWS Amplify) are allowed ONLY if explicitly requested by the user.\\n\n\\n\nMAPS:\\n\n- OpenStreetMap is the default provider.\\n\n- Alternative providers (Google Maps, Mapbox) are allowed ONLY if explicitly requested by the user.\\n",
                 "operationId": "horizons_createWebsiteV1",
                 "requestBody": {
                     "required": true,
@@ -5259,13 +5403,92 @@
                 }
             }
         },
+        "/api/horizons/v1/websites/{websiteId}/messages": {
+            "post": {
+                "tags": [
+                    "Horizons: Websites"
+                ],
+                "summary": "Edit website",
+                "description": "Edit an existing Hostinger Horizons website with a follow-up message.\\n\nUse this tool when the user wants to change, extend or fix a website that already exists.\\n\nThis tool queues the requested changes and returns the website URL and ID.\nThe changes are applied asynchronously.\\n\nAfter invoking this tool, your chat reply must be EXACTLY 1 sentence summarizing\nthat Hostinger Horizons is now applying the requested changes and they will be ready\nin a few minutes, and you should provide the website URL to the user immediately.\nDo not write code.\\n\nIf the tool call fails with an error, you should provide a clear explanation of the error\nand do not generate code yourself in the chat.",
+                "operationId": "horizons_editWebsiteV1",
+                "parameters": [
+                    {
+                        "$ref": "#/components/parameters/website_id_path"
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "$ref": "#/components/schemas/Horizons.V1.Websites.EditWebsiteRequest"
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "Success response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Horizons.V1.Websites.CreatedWebsiteResource"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "$ref": "#/components/responses/Common.Response.UnprocessableContentResponse"
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Common.Response.UnauthorizedResponse"
+                    },
+                    "500": {
+                        "$ref": "#/components/responses/Common.Response.ErrorResponse"
+                    }
+                }
+            }
+        },
+        "/api/horizons/v1/websites/{websiteId}/publish": {
+            "post": {
+                "tags": [
+                    "Horizons: Websites"
+                ],
+                "summary": "Publish website",
+                "description": "Publish a Hostinger Horizons website so its latest changes go live.\\n\nUse this tool when the user asks to publish, deploy or make their website live.\\n\nThis tool starts the publish process and returns the URL the website will be live on.\nPublishing happens asynchronously and takes a few minutes.\\n\nAfter invoking this tool, your chat reply must be EXACTLY 1 sentence summarizing\nthat the website is being published and you should provide the published URL to the user immediately.",
+                "operationId": "horizons_publishWebsiteV1",
+                "parameters": [
+                    {
+                        "$ref": "#/components/parameters/website_id_path"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Success response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Horizons.V1.Websites.PublishedWebsiteResource"
+                                }
+                            }
+                        }
+                    },
+                    "401": {
+                        "$ref": "#/components/responses/Common.Response.UnauthorizedResponse"
+                    },
+                    "500": {
+                        "$ref": "#/components/responses/Common.Response.ErrorResponse"
+                    }
+                }
+            }
+        },
         "/api/horizons/v1/websites/{websiteId}": {
             "get": {
                 "tags": [
                     "Horizons: Websites"
                 ],
                 "summary": "Get website",
-                "description": "Get a link for the user to edit their website in Hostinger Horizons interface.\\n\nUse this tool when user wants to modify, edit or add new features to an existing website.\\n\nWebsites can only be edited in Hostinger Horizons interface in the provided website URL.",
+                "description": "Get the link for the user to open their website in Hostinger Horizons interface.\\n\nUse this tool when the user wants the link to an existing website, or when you need its\nwebsite URL before or after editing it.\\n\nWebsites can be edited with the `Edit website` tool, or by the user in Hostinger Horizons\ninterface in the provided website URL.",
                 "operationId": "horizons_getWebsiteV1",
                 "parameters": [
                     {
@@ -13598,7 +13821,7 @@
                     "VPS: Virtual machine"
                 ],
                 "summary": "Purchase new virtual machine",
-                "description": "Purchase and setup a new virtual machine.\n\nIf virtual machine setup fails for any reason, login to\n[hPanel](https://hpanel.hostinger.com/) and complete the setup manually.\n\nIf no payment method is provided, your default payment method will be used automatically.\n\nUse this endpoint to create new VPS instances.",
+                "description": "Purchase and setup a new virtual machine.\n\nIf virtual machine setup fails for any reason, login to\n[hPanel](https://hpanel.hostinger.com/) and complete the setup manually.\n\nIf no payment method is provided, your default payment method will be used automatically.\n\nIf the response is `202 Accepted`, the payment is still being processed and the virtual machine\nwas not set up. Login to\n[hPanel](https://hpanel.hostinger.com/) and complete the setup manually.\n\nUse this endpoint to create new VPS instances.",
                 "operationId": "VPS_purchaseNewVirtualMachineV1",
                 "requestBody": {
                     "required": true,
@@ -13617,6 +13840,16 @@
                             "application/json": {
                                 "schema": {
                                     "$ref": "#/components/schemas/Billing.V1.Order.VirtualMachineOrderResource"
+                                }
+                            }
+                        }
+                    },
+                    "202": {
+                        "description": "Payment is being processed, the order will complete asynchronously",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/Billing.V1.Order.PaymentProcessingResource"
                                 }
                             }
                         }
@@ -17232,6 +17465,41 @@
                 },
                 "type": "object"
             },
+            "Domains.V1.Portfolio.SetupRequest": {
+                "properties": {
+                    "domain_contacts": {
+                        "description": "Domain contact information",
+                        "properties": {
+                            "owner_id": {
+                                "description": "Owner contact WHOIS record ID",
+                                "type": "integer",
+                                "example": 741288
+                            },
+                            "admin_id": {
+                                "description": "Administrative contact WHOIS record ID",
+                                "type": "integer",
+                                "example": 546123
+                            },
+                            "billing_id": {
+                                "description": "Billing contact WHOIS record ID",
+                                "type": "integer",
+                                "example": 741288
+                            },
+                            "tech_id": {
+                                "description": "Technical contact WHOIS record ID",
+                                "type": "integer",
+                                "example": 741288
+                            }
+                        },
+                        "type": "object"
+                    },
+                    "additional_details": {
+                        "description": "Additional registration data, possible values depends on TLD",
+                        "type": "object"
+                    }
+                },
+                "type": "object"
+            },
             "Domains.V1.Portfolio.UpdateNameserversRequest": {
                 "required": [
                     "ns1",
@@ -17643,7 +17911,7 @@
             "Ecommerce.V1.Product.UploadProductImageRequest": {
                 "properties": {
                     "image_url": {
-                        "description": "Publicly reachable URL of the raster image (JPEG, PNG, GIF or WebP), maximum 15MB. The image is\nfetched, virus-scanned and validated by content, then stored on the CDN. SVG is not accepted.\nProvide either this or object_name.",
+                        "description": "Publicly reachable URL of a raster image (JPEG, PNG, GIF or WebP), maximum 15MB. Fetching\nthe image requires HTTPS on port 443 without embedded credentials. At most one redirect\nis allowed; its destination must meet the same URL requirements. Private or reserved\nnetwork destinations, unsupported URLs and longer redirect chains are rejected. The image\nis fetched, virus-scanned and validated by content, then stored on the CDN. SVG is not\naccepted. Provide either this or object_name.",
                         "type": "string",
                         "maxLength": 2048,
                         "example": "https://images.example.com/product.png"
@@ -17974,6 +18242,39 @@
                                     "type": "string",
                                     "maxLength": 20000,
                                     "example": "Create a landing page for a coffee shop with a hero section, menu, and contact form"
+                                }
+                            },
+                            "type": "object"
+                        }
+                    }
+                },
+                "type": "object"
+            },
+            "Horizons.V1.Websites.EditWebsiteRequest": {
+                "required": [
+                    "message"
+                ],
+                "properties": {
+                    "message": {
+                        "type": "array",
+                        "items": {
+                            "required": [
+                                "type",
+                                "text"
+                            ],
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "text"
+                                    ],
+                                    "example": "text"
+                                },
+                                "text": {
+                                    "description": "Detailed description of the changes to apply to the website.\nInclude which sections, features, content or design should change and how.\nThe specification should be detailed and comprehensive, covering all requested changes.",
+                                    "type": "string",
+                                    "maxLength": 20000,
+                                    "example": "Add a testimonials section below the menu and make the hero background green"
                                 }
                             },
                             "type": "object"
@@ -21924,6 +22225,34 @@
                 },
                 "type": "object"
             },
+            "Billing.V1.Order.PaymentProcessingResource": {
+                "properties": {
+                    "id": {
+                        "description": "Order ID",
+                        "type": "integer",
+                        "example": 2957086
+                    },
+                    "subscription_id": {
+                        "description": "Subscription ID, use it to find the product once the order completes",
+                        "type": "string",
+                        "example": "Azz353Uhl1xC54pR0",
+                        "nullable": true
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": [
+                            "payment_initiated"
+                        ],
+                        "example": "payment_initiated"
+                    },
+                    "message": {
+                        "description": "Explanation of what happens next",
+                        "type": "string",
+                        "example": "Payment is being processed. The order will complete automatically once payment is confirmed."
+                    }
+                },
+                "type": "object"
+            },
             "Billing.V1.Order.VirtualMachineOrderResource": {
                 "properties": {
                     "order": {
@@ -22802,6 +23131,11 @@
                             "organization"
                         ],
                         "example": "individual"
+                    },
+                    "is_default": {
+                        "description": "Whether the profile is pre-selected when registering new domains of its TLD",
+                        "type": "boolean",
+                        "example": true
                     },
                     "whois_details": {
                         "description": "WHOIS profile details",
@@ -24326,6 +24660,97 @@
                         "description": "The website ID",
                         "type": "string",
                         "example": "123e4567-e89b-12d3-a456-426614174000"
+                    }
+                },
+                "type": "object"
+            },
+            "Horizons.V1.Websites.PublishedWebsiteResource": {
+                "required": [
+                    "status",
+                    "published_url",
+                    "website_url",
+                    "website_id"
+                ],
+                "properties": {
+                    "status": {
+                        "description": "Always `publishing` - the build runs asynchronously after this response",
+                        "type": "string",
+                        "enum": [
+                            "publishing"
+                        ],
+                        "example": "publishing"
+                    },
+                    "published_url": {
+                        "description": "The URL the published website will be live on in a few minutes",
+                        "type": "string",
+                        "example": "https://palegreen-dragonfly-303128.hostingersite.com"
+                    },
+                    "website_url": {
+                        "description": "The website URL for the user to track progress in Hostinger Horizons interface",
+                        "type": "string",
+                        "example": "https://horizons.hostinger.com/123e4567-e89b-12d3-a456-426614174000?location=chatgpt"
+                    },
+                    "website_id": {
+                        "description": "The website ID",
+                        "type": "string",
+                        "example": "123e4567-e89b-12d3-a456-426614174000"
+                    }
+                },
+                "type": "object"
+            },
+            "Horizons.V1.Websites.WebsiteCollection": {
+                "description": "Array of [`Horizons.V1.Websites.WebsiteResource`](#model/horizonsv1websiteswebsiteresource)",
+                "type": "array",
+                "items": {
+                    "$ref": "#/components/schemas/Horizons.V1.Websites.WebsiteResource"
+                }
+            },
+            "Horizons.V1.Websites.WebsiteResource": {
+                "required": [
+                    "website_id",
+                    "status",
+                    "created_at",
+                    "website_url"
+                ],
+                "properties": {
+                    "website_id": {
+                        "description": "The website ID",
+                        "type": "string",
+                        "example": "123e4567-e89b-12d3-a456-426614174000"
+                    },
+                    "description": {
+                        "description": "The website description",
+                        "type": "string",
+                        "example": "Coffee shop landing page",
+                        "nullable": true
+                    },
+                    "domain": {
+                        "description": "The domain the website is published on, if it has been published",
+                        "type": "string",
+                        "example": "example.com",
+                        "nullable": true
+                    },
+                    "status": {
+                        "description": "The website status",
+                        "type": "string",
+                        "enum": [
+                            "active",
+                            "suspended",
+                            "deleting",
+                            "deleted"
+                        ],
+                        "example": "active"
+                    },
+                    "created_at": {
+                        "description": "The website creation date",
+                        "type": "string",
+                        "format": "date-time",
+                        "example": "2026-01-15T10:30:45Z"
+                    },
+                    "website_url": {
+                        "description": "The website URL for the user to access their website in Hostinger Horizons interface",
+                        "type": "string",
+                        "example": "https://horizons.hostinger.com/123e4567-e89b-12d3-a456-426614174000"
                     }
                 },
                 "type": "object"

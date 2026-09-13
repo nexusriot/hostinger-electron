@@ -1,6 +1,6 @@
 {
   "name": "hostinger-electron",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Desktop app for the whole Hostinger API \u2014 VPS, hosting, WordPress, domains, DNS, email, ecommerce, Reach, agency hosting and billing. Electron port of hostinger-tui.",
   "author": "nexusriot",
   "license": "MIT",

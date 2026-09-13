@@ -251,6 +251,7 @@ const PRODUCT_TABS = [
         ],
         rowOps: [
           { op: 'domainsGetDomainDetailsV1', label: 'Details', params: (r) => ({ domain: r.domain }) },
+          { op: 'domainsCompleteDomainSetupV1', label: 'Complete setup', params: (r) => ({ domain: r.domain }) },
           { op: 'domainsUpdateDomainNameserversV1', label: 'Nameservers', params: (r) => ({ domain: r.domain }) },
           { op: 'domainsEnableDomainLockV1', label: 'Lock', params: (r) => ({ domain: r.domain }) },
           { op: 'domainsDisableDomainLockV1', label: 'Unlock', danger: true, params: (r) => ({ domain: r.domain }) },
@@ -768,12 +769,20 @@ const PRODUCT_TABS = [
     id: 'horizons', label: 'Horizons', icon: '✨', product: 'Horizons',
     sections: [
       {
-        id: 'websites', label: 'Websites',
-        toolbarOps: [
-          { op: 'horizonsCreateWebsiteV1', label: '+ Horizons website', primary: true },
-          { op: 'horizonsGetWebsiteV1', label: 'Get website' },
+        id: 'websites', label: 'Websites', list: 'horizonsGetWebsiteListV1',
+        columns: [col('website_id', 'ID', 'mono'), col('description', 'Description'),
+          { label: 'Status', render: (r) => statusCell(r.status) },
+          col('domain', 'Domain'), timeCol('created_at', 'Created')],
+        detail: true, detailTitle: (r) => r.description || r.website_id,
+        toolbarOps: [{ op: 'horizonsCreateWebsiteV1', label: '+ Horizons website', primary: true }],
+        rowOps: [
+          { op: 'horizonsGetWebsiteV1', label: 'Editor link', params: (r) => ({ websiteId: r.website_id }) },
+          { op: 'horizonsEditWebsiteV1', label: 'Edit', params: (r) => ({ websiteId: r.website_id }) },
+          { op: 'horizonsPublishWebsiteV1', label: 'Publish', params: (r) => ({ websiteId: r.website_id }) },
+          { op: 'horizonsCloneWebsiteV1', label: 'Clone', params: (r) => ({ websiteId: r.website_id }) },
         ],
-        note: 'Horizons exposes creation and lookup only; list Horizons sites from Hosting → Websites (website_types=horizons).',
+        empty: 'No Horizons websites.',
+        note: 'Horizons sites are built from prompts: "Edit" sends a follow-up message to the builder and "Publish" starts an asynchronous build. Published sites also show up under Hosting → Websites.',
       },
     ],
   },

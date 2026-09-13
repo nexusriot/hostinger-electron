@@ -246,7 +246,7 @@ class HostingerClient {
     return collectPages((page) => this._do('GET', `${path}${sep}page=${page}`));
   }
 
-  // ===== catalogue-driven surface (all 373 documented operations) =====
+  // ===== catalogue-driven surface (all 378 documented operations) =====
 
   // request runs any catalogued operation by client method name or OpenAPI
   // operationId. `params` is one flat object: path parameters, query

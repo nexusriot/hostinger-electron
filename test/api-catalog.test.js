@@ -114,3 +114,13 @@ test('the documentation lists every operation and its client method', () => {
     assert.ok(doc.includes('`' + op.path + '`'), 'doc misses endpoint ' + op.path);
   }
 });
+
+test('the documented pagination summary is counted from the catalogue', () => {
+  const doc = fs.readFileSync(gen.DOC_PATH, 'utf8');
+  const paged = OPERATIONS.filter((o) => o.paged);
+  const fixed = paged.filter((o) => !o.params.some((p) => p.in === 'query' && p.name === 'per_page'));
+  assert.ok(doc.includes('**Pagination** | ' + paged.length + ' operations take a `page` parameter'),
+    'the doc does not state the catalogue\'s paged operation count (' + paged.length + ')');
+  assert.ok(doc.includes('the other ' + fixed.length + ' use a fixed page size'),
+    'the doc does not state how many paged operations ignore per_page (' + fixed.length + ')');
+});

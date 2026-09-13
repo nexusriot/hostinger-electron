@@ -3,7 +3,7 @@
 /* ============================================================================
  * Catalogue-driven UI engine.
  *
- * Every one of the 373 documented Hostinger operations is described in
+ * Every one of the 378 documented Hostinger operations is described in
  * src/api-catalog.js (generated from the OpenAPI document). The main process
  * hands that catalogue to the renderer at boot, and this file turns it into UI:
  * forms are built from an operation's parameters and body fields, results are
@@ -208,7 +208,8 @@ async function runOperation(name, { prefill = {}, title, confirm, showResult, on
 /* ------------------------------------------------------- product screens --- */
 
 // Section descriptors (see product-views.js) are deliberately small:
-//   { id, label, list:{op, all, params}, columns, rowOps, toolbarOps, needs }
+//   { id, label, list, all, params, needs, columns, detail, detailTitle,
+//     toolbarOps, rowOps, note, empty }
 // Anything they don't spell out — forms, validation, result rendering — comes
 // from the catalogue.
 
