@@ -67,7 +67,7 @@ test('findOperation resolves by method name and by operationId', () => {
 test('products group the whole catalogue', () => {
   const byProduct = operationsByProduct();
   assert.equal([...byProduct.values()].reduce((n, l) => n + l.length, 0), OPERATIONS.length);
-  for (const p of ['VPS', 'Hosting', 'Domains', 'DNS', 'Mail', 'WordPress', 'Ecommerce', 'Reach', 'Billing', 'Agency Hosting', 'Horizons']) {
+  for (const p of ['VPS', 'Hosting', 'Domains', 'DNS', 'Mail', 'WordPress', 'Ecommerce', 'Reach', 'Billing', 'Agency Hosting', 'GPU', 'Managed Apps', 'Agent Readiness']) {
     assert.ok(byProduct.has(p), 'missing product: ' + p);
   }
 });
@@ -88,6 +88,41 @@ test('paged operations are the ones taking a page parameter', () => {
 test('generator output is committed and up to date', () => {
   assert.equal(fs.readFileSync(gen.CATALOG_PATH, 'utf8'), gen.catalogSource());
   assert.equal(fs.readFileSync(gen.DOC_PATH, 'utf8'), gen.docSource());
+});
+
+test('deprecated operations point at the successor the spec names', () => {
+  const deprecated = OPERATIONS.filter((o) => o.deprecated);
+  assert.ok(deprecated.length > 0);
+  for (const op of deprecated) {
+    if (!op.replacedBy) continue;
+    const next = findOperation(op.replacedBy);
+    assert.ok(next, `${op.name}: successor ${op.replacedBy} is not in the catalogue`);
+    assert.notEqual(next.name, op.name);
+    assert.ok(!next.deprecated, `${op.name}: successor ${next.name} is itself deprecated`);
+  }
+  assert.equal(findOperation('vpsGetMetricsV1').replacedBy, 'vpsGetMetricsV2');
+  assert.equal(findOperation('hostingCreateWebsiteV1').replacedBy, 'hostingStartWebsiteSetupV1');
+  assert.ok(OPERATIONS.every((o) => o.deprecated || !o.replacedBy), 'only deprecated operations carry a successor');
+});
+
+test('non-200 success codes are recorded', () => {
+  assert.equal(findOperation('hostingUpdatePHPVersionV2').status, 202);
+  assert.equal(findOperation('vpsGetActionsV1').status, undefined, '200 is the default and is left out');
+  for (const op of OPERATIONS) if (op.status !== undefined) assert.ok([201, 202, 204].includes(op.status), `${op.name}: ${op.status}`);
+});
+
+test('the documentation states conventions the spec backs up', () => {
+  const doc = fs.readFileSync(gen.DOC_PATH, 'utf8');
+  for (const state of spec.components.schemas['VPS.V1.Action.ActionResource'].properties.state.enum) {
+    assert.ok(doc.includes('`' + state + '`'), 'action state missing from the doc: ' + state);
+  }
+  assert.ok(doc.includes('## Deprecated operations'));
+  assert.ok(doc.includes('"correlation_id"'));
+  // Every code sample must name a real client method.
+  for (const m of doc.matchAll(/client\.([A-Za-z0-9]+)\(/g)) {
+    assert.ok(findOperation(m[1]) || ['request', 'requestRaw', 'listAll', 'waitForJob', 'waitForAction', 'restartVM'].includes(m[1]), 'doc sample calls unknown method ' + m[1]);
+  }
+  for (const op of OPERATIONS) assert.ok(doc.includes(`<code>${op.name}</code>`), 'doc has no response block for ' + op.name);
 });
 
 test('generator maps operationIds onto identifiers', () => {

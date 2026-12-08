@@ -14,7 +14,7 @@ const MAX_ENTRIES = 200;
 function isMutation(method) {
   const op = findOperation(method);
   if (op) return op.method !== 'GET';
-  return !/^(list|get|ping)/.test(String(method || ''));
+  return !/^(list|get|ping|wait)/.test(String(method || ''));
 }
 
 // summarize renders a call's first argument for the log: a scalar as-is, an

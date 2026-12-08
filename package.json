@@ -1,7 +1,7 @@
 {
   "name": "hostinger-electron",
-  "version": "0.3.0",
-  "description": "Desktop app for the whole Hostinger API \u2014 VPS, hosting, WordPress, domains, DNS, email, ecommerce, Reach, agency hosting and billing. Electron port of hostinger-tui.",
+  "version": "0.4.0",
+  "description": "Desktop app for the whole Hostinger API — VPS, GPU, hosting, WordPress, domains, DNS, email, ecommerce, Reach, agency hosting, managed apps and billing. Electron port of hostinger-tui.",
   "author": "nexusriot",
   "license": "MIT",
   "homepage": "https://github.com/nexusriot/hostinger-tui",
@@ -29,7 +29,7 @@
   "build": {
     "appId": "io.github.nexusriot.hostinger-electron",
     "productName": "Hostinger VPS",
-    "copyright": "Copyright \u00a9 2026 nexusriot",
+    "copyright": "Copyright © 2026 nexusriot",
     "files": [
       "src/**/*",
       "renderer/**/*",

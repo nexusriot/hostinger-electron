@@ -3,7 +3,7 @@
 /* ============================================================================
  * Catalogue-driven UI engine.
  *
- * Every one of the 378 documented Hostinger operations is described in
+ * Every documented Hostinger operation is described in
  * src/api-catalog.js (generated from the OpenAPI document). The main process
  * hands that catalogue to the renderer at boot, and this file turns it into UI:
  * forms are built from an operation's parameters and body fields, results are
@@ -74,7 +74,16 @@ function formFieldFor(f, value) {
     if (!f.required) opts.unshift({ value: '', label: '—' });
     return { ...base, type: 'select', options: opts, value: value !== undefined ? String(value) : (f.default !== undefined ? String(f.default) : opts[0].value) };
   }
-  if (f.type === 'boolean') return { ...base, type: 'checkbox', value: value !== undefined ? !!value : !!f.default };
+  if (f.type === 'boolean') {
+    // An optional flag has three states: leave it alone, true, false. A plain
+    // checkbox would send `false` for every flag the user never touched, and on
+    // a PATCH that silently switches things off.
+    if (!f.required && f.default === undefined) {
+      const picked = value === true || value === 'true' ? 'true' : (value === false || value === 'false' ? 'false' : '');
+      return { ...base, type: 'select', value: picked, options: [{ value: '', label: '— leave unchanged —' }, { value: 'true', label: 'yes' }, { value: 'false', label: 'no' }] };
+    }
+    return { ...base, type: 'checkbox', value: value !== undefined ? !!value : !!f.default };
+  }
   if (f.type === 'integer' || f.type === 'number') return { ...base, type: 'number', value: value !== undefined ? value : (f.default !== undefined ? f.default : ''), placeholder: f.example != null ? String(f.example) : '' };
   if (f.type === 'json') {
     const seed = value !== undefined ? value : f.example;
@@ -95,7 +104,11 @@ function coerceValues(o, raw) {
   for (const f of fieldsOf(o)) {
     const v = raw[f.name];
     if (v === undefined) continue;
-    if (f.type === 'boolean') { out[f.name] = !!v; continue; }
+    if (f.type === 'boolean') {
+      if (v === '' || v === null) continue;            // tri-state: left unchanged
+      out[f.name] = v === 'false' ? false : !!v;
+      continue;
+    }
     if (v === null || v === '' || (Array.isArray(v) && !v.length && !f.required)) { if (f.required && !Array.isArray(v)) out[f.name] = v; continue; }
     if (f.type === 'integer' || f.type === 'number') { out[f.name] = Number(v); continue; }
     if (f.type === 'json') {
@@ -196,6 +209,19 @@ async function runOperation(name, { prefill = {}, title, confirm, showResult, on
 
   const data = await tryApi(name, values);
   if (data === undefined) return undefined;
+  // 202 Accepted with a job_id: the work is only queued. Follow the job in the
+  // background and report how it ended, instead of calling the click "done".
+  if (data && typeof data === 'object' && typeof data.job_id === 'string' && data.job_id) {
+    toast(heading, `Queued — job ${data.job_id}`, 'ok');
+    followJob(heading, data.job_id, onDone);
+    return data;
+  }
+  // A VPS mutation answers with an action that is still running: same idea.
+  const vmId = values.virtualMachineId;
+  if (o.product === 'VPS' && vmId !== undefined && pendingAction(data)) {
+    followAction(heading, vmId, data, onDone);
+    return data;
+  }
   if (showResult !== false && (o.method === 'GET' || (data && typeof data === 'object' && Object.keys(data).length))) {
     await modalPanel(heading, resultNode(data));
   } else {
@@ -205,6 +231,45 @@ async function runOperation(name, { prefill = {}, title, confirm, showResult, on
   return data;
 }
 
+// followJob waits for a queued hosting job and reports its outcome. It never
+// blocks the UI: the list refreshes once the job has actually finished.
+async function followJob(heading, jobId, onDone) {
+  const job = await tryApi('waitForJob', jobId);
+  if (!job) return;
+  if (job.status === 'succeeded') toast(heading, 'Completed', 'ok');
+  else if (job.status === 'failed') toast(heading, 'Failed: ' + ((job.error && job.error.message) || 'no reason given'), 'err');
+  else toast(heading, `Still ${job.status || 'running'} — check job ${jobId} later`, '');
+  if (onDone) await onDone(job);
+}
+
+const ACTION_FINAL = ['success', 'error', 'cancelled'];
+
+// pendingAction recognises a VPS action record that has not finished yet.
+function pendingAction(data) {
+  const ok = data && typeof data === 'object' && Number.isInteger(data.id) && data.id > 0
+    && typeof data.state === 'string' && data.state && !ACTION_FINAL.includes(data.state);
+  return ok ? data : null;
+}
+
+// followAction announces a started VPS action, waits for it in the background
+// and reports how it ended. `onDone` runs once the action is final — that is
+// when the VM's state has really changed and a refresh shows something new.
+async function followAction(heading, vmId, action, onDone) {
+  toast(heading, `Started — action #${action.id} (${action.state})`, 'ok');
+  const end = await tryApi('waitForAction', vmId, action.id);
+  if (!end) return;
+  if (end.timedOut) toast(heading, `Still ${end.state || 'running'} — see the VM's actions log`, '');
+  else if (end.state === 'success') toast(heading, 'Completed', 'ok');
+  else toast(heading, end.state === 'cancelled' ? 'Cancelled' : 'Failed — see the VM\'s actions log', 'err');
+  if (onDone) await onDone(end);
+}
+
+// deprecationNote says what to call instead of a deprecated operation.
+function deprecationNote(o) {
+  if (!o.deprecated) return '';
+  return o.replacedBy ? ` (deprecated — use ${o.replacedBy})` : ' (deprecated)';
+}
+
 /* ------------------------------------------------------- product screens --- */
 
 // Section descriptors (see product-views.js) are deliberately small:
@@ -212,6 +277,12 @@ async function runOperation(name, { prefill = {}, title, confirm, showResult, on
 //     toolbarOps, rowOps, note, empty }
 // Anything they don't spell out — forms, validation, result rendering — comes
 // from the catalogue.
+
+// SectionEditors lets a section replace the generic table with a purpose-built
+// screen: `{ editor: 'dnsZone' }` in a descriptor hands the loaded rows to
+// SectionEditors.dnsZone(view, { tab, sec, rows, params, refresh }). Editors
+// register themselves (see dns-editor.js); without one the table is used.
+const SectionEditors = {};
 
 const ProductState = {};   // per-product context values, e.g. { Hosting: {websiteId: 42} }
 const MAX_TABLE_ROWS = 500;
@@ -297,7 +368,7 @@ async function renderSection(view, tab, sec) {
   if (sec.toolbarOps && sec.toolbarOps.length) {
     const tb = h('div', { class: 'toolbar' });
     for (const t of sec.toolbarOps) {
-      tb.append(h('button', { class: t.primary ? 'primary' : 'sm', title: `${op(t.op).method} ${op(t.op).path}`, onclick: () => runOperation(t.op, { prefill: { ...params, ...(t.prefill || {}) }, showResult: t.showResult, onDone: refresh }) }, t.label || op(t.op).summary));
+      tb.append(h('button', { class: t.primary ? 'primary' : 'sm', title: `${op(t.op).method} ${op(t.op).path}`, onclick: () => runOperation(t.op, { prefill: { ...params, ...(t.prefill || {}) }, showResult: t.showResult, confirm: t.confirm, onDone: refresh }) }, t.label || op(t.op).summary));
     }
     view.append(tb);
   }
@@ -320,13 +391,18 @@ async function renderSection(view, tab, sec) {
     return;
   }
 
+  if (sec.editor && SectionEditors[sec.editor]) {
+    await SectionEditors[sec.editor](view, { tab, sec, rows, params, refresh });
+    return;
+  }
+
   const columns = (sec.columns || defaultColumns(rows)).slice();
   if (sec.rowOps && sec.rowOps.length) {
     columns.push({
       label: '', cls: 'actions', render: (r) => h('div', { class: 'action-grid' }, ...sec.rowOps.map((ra) => h('button', {
         class: ra.danger ? 'sm danger' : 'sm',
         title: `${op(ra.op).method} ${op(ra.op).path}`,
-        onclick: (e) => { e.stopPropagation(); runOperation(ra.op, { prefill: { ...params, ...(ra.params ? ra.params(r) : {}) }, showResult: ra.showResult, onDone: refresh }); },
+        onclick: (e) => { e.stopPropagation(); runOperation(ra.op, { prefill: { ...params, ...(ra.params ? ra.params(r) : {}) }, showResult: ra.showResult, confirm: ra.confirm, onDone: refresh }); },
       }, ra.label || op(ra.op).summary))),
     });
   }
@@ -374,7 +450,7 @@ async function renderAllOperations(view, tab) {
     const rows = list.map((o) => ({
       op: o,
       method: o.method,
-      summary: o.summary + (o.deprecated ? ' (deprecated)' : ''),
+      summary: o.summary + deprecationNote(o),
       path: o.path,
       wired: wired.has(o.name) ? 'in UI' : '',
     }));

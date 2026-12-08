@@ -24,10 +24,24 @@ function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); return n; 
 let busyCount = 0;
 function setBusy(on) { busyCount += on ? 1 : -1; if (busyCount < 0) busyCount = 0; $('#busy').classList.toggle('hidden', busyCount === 0); }
 
+// The main process reports the API's rate-limit budget with every reply; the
+// top bar shows the latest reading so a heavy session sees a 429 coming.
+function noteRate(res) {
+  const r = res && res.rate;
+  const el = $('#rate');
+  if (!el || !r || !(r.limit > 0)) return;
+  const left = Math.max(0, r.remaining);
+  el.textContent = `API ${left}/${r.limit}`;
+  el.className = 'rate ' + (left <= Math.max(5, Math.floor(r.limit / 10)) ? 'low' : (left <= r.limit / 3 ? 'warn' : 'ok'));
+  el.title = `${left} of ${r.limit} requests left this minute, as of ${new Date(r.at).toLocaleTimeString()}. `
+    + (el.className.endsWith('low') ? 'Long lists are being paced to stay under the limit.' : 'The budget refills every minute.');
+}
+
 async function apiCall(method, ...args) {
   setBusy(true);
   try {
     const res = await window.api.call(method, ...args);
+    noteRate(res);
     if (!res || res.ok === false) { const msg = (res && res.error) || 'request failed'; toast('Error', msg, 'err'); throw new Error(msg); }
     return res.data;
   } finally { setBusy(false); }
@@ -41,6 +55,7 @@ async function quietApi(method, ...args) {
   setBusy(true);
   try {
     const res = await window.api.call(method, ...args);
+    noteRate(res);
     return res && res.ok !== false ? res.data : undefined;
   } catch { return undefined; } finally { setBusy(false); }
 }
@@ -185,15 +200,29 @@ function mergeRow(row, fetched) {
 function infoCard(title, pairs) { const dl = h('dl', { class: 'kv' }); for (const [k, v] of pairs) dl.append(kv(k, v)); return h('div', { class: 'card' }, h('h3', {}, title), dl); }
 function actionsCard(title, buttons) { return h('div', { class: 'card' }, h('h3', {}, title), h('div', { class: 'action-grid' }, ...buttons.filter(Boolean))); }
 function btn(label, onclick, cls = 'sm') { return h('button', { class: cls, onclick }, label); }
-function action(method, args, { confirm, okMsg, after } = {}) {
+// action builds a click handler for one API call. `after` runs as soon as the
+// call is accepted. When the call starts a VPS action (`vm` names the machine)
+// the action is followed to its end and `done` runs then — that is the moment
+// the VM has actually changed.
+function action(method, args, { confirm, okMsg, after, vm, done } = {}) {
   return async () => {
     if (confirm && !(await confirmDialog(confirm.title, confirm.body))) return;
-    if ((await tryApi(method, ...args)) !== undefined) { toast(okMsg || 'Done', null, 'ok'); if (after) after(); }
+    settle(await tryApi(method, ...args), { okMsg, after, vm, done });
   };
+}
+// settle reports the outcome of a call that may have started a VPS action.
+// Returns false when the call itself failed (tryApi already said why).
+function settle(res, { okMsg, body, after, vm, done } = {}) {
+  if (res === undefined) return false;
+  const act = vm !== undefined ? pendingAction(res) : null;
+  if (act) followAction(okMsg || 'Action', vm, act, done);
+  else { toast(okMsg || 'Done', body || null, 'ok'); if (done) done(); }
+  if (after) after();
+  return true;
 }
 
 /* ============================ app shell ============================ */
-const App = { cfg: null, tab: 'dashboard' };
+const App = { cfg: null, tab: 'dashboard', detail: null };
 // The VPS tabs are hand-built (they carry the metrics charts, SSH helper and
 // action polling); every other product tab is generated from PRODUCT_TABS by
 // the catalogue-driven engine in api-ui.js.
@@ -224,6 +253,7 @@ for (const tab of PRODUCT_TABS) VIEWS[tab.id] = (view) => renderProduct(view, ta
 let renderToken = 0;
 async function renderTab() {
   const token = ++renderToken;
+  App.detail = null;
   const stage = h('section', {});
   if (!App.cfg.tokenSet) stage.append(tokenBanner());
   const fn = VIEWS[App.tab];
@@ -282,7 +312,7 @@ VIEWS.console = async function (view) {
     list.append(table(rows, [
       { label: 'Verb', cls: 'mono', render: (o) => h('span', { class: 'verb ' + o.method.toLowerCase() }, o.method) },
       { key: 'tag', label: 'Product' },
-      { label: 'Operation', render: (o) => h('div', {}, h('div', {}, o.summary + (o.deprecated ? ' (deprecated)' : '')), h('div', { class: 'help mono' }, o.name)) },
+      { label: 'Operation', render: (o) => h('div', {}, h('div', {}, o.summary + deprecationNote(o)), h('div', { class: 'help mono' }, o.name)) },
       { label: 'Endpoint', cls: 'mono', render: (o) => pathCell(o.path) },
       { label: '', cls: 'actions', render: (o) => h('div', { class: 'action-grid' },
         h('button', { class: o.method === 'DELETE' ? 'sm danger' : 'sm', onclick: () => runOperation(o.name) }, 'Run'),
@@ -313,8 +343,8 @@ function operationDocNode(o) {
   return h('div', { class: 'detail' },
     infoCard(o.summary, [
       ['Endpoint', `${o.method} ${o.path}`], ['Client method', o.name], ['operationId', o.opId],
-      ['Product', o.tag], ['Returns', o.returns], ['Paginated', o.paged ? 'yes (page)' : 'no'],
-      ['Deprecated', o.deprecated ? 'yes' : 'no'], ['Description', o.description || '—']]),
+      ['Product', o.tag], ['Returns', `${o.status || 200} · ${o.returns}`], ['Paginated', o.paged ? 'yes (page)' : 'no'],
+      ['Deprecated', o.deprecated ? (o.replacedBy ? 'yes — use ' + o.replacedBy : 'yes') : 'no'], ['Description', o.description || '—']]),
     h('div', { class: 'card' }, h('h3', {}, 'Parameters'),
       table(rows, [
         { key: 'name', label: 'Name', cls: 'mono' }, { key: 'where', label: 'In' }, { key: 'type', label: 'Type' },
@@ -353,9 +383,13 @@ VIEWS.vms = (view) => {
 };
 
 async function vmDetails(id, row) {
-  const view = clear($('#view')); crumb('VM', id);
+  const token = ++renderToken;
   const v = mergeRow(row, await apiCall('getVM', id));
-  const refresh = () => vmDetails(id, row);
+  if (token !== renderToken) return;   // the user moved on while this was loading
+  const view = clear($('#view')); crumb('VM', id);
+  App.detail = 'vm:' + id;
+  // An action can finish minutes later; only redraw if this VM is still on screen.
+  const refresh = () => { if (App.detail === 'vm:' + id) vmDetails(id, row); };
   const ptrID = (v.ipv4 && v.ipv4[0] && v.ipv4[0].id) || 0;
 
   view.append(backLink('vms'),
@@ -367,17 +401,17 @@ async function vmDetails(id, row) {
         ['Template', v.template || v.templateID], ['Region', v.region || v.dataCenterID],
         ['Nameservers', [v.ns1, v.ns2].filter(Boolean).join(', ')], ['Created', fmtTime(v.createdAt)]]),
       actionsCard('Power', [
-        btn('Start', action('startVM', [id], { okMsg: 'Starting', after: refresh })),
-        btn('Stop', action('stopVM', [id], { confirm: { title: 'Stop VM?', body: id }, okMsg: 'Stopping', after: refresh })),
-        btn('Restart', action('restartVM', [id], { confirm: { title: 'Restart VM?', body: id }, okMsg: 'Restarting', after: refresh })),
-        btn('Start recovery', async () => { const f = await openForm({ title: 'Start recovery mode', sub: id, submitLabel: 'Start', fields: [{ name: 'pw', label: 'Temporary root password', type: 'password' }] }); if (f && (await tryApi('startRecovery', id, f.pw)) !== undefined) { toast('Recovery starting', null, 'ok'); refresh(); } }),
-        btn('Stop recovery', action('stopRecovery', [id], { okMsg: 'Leaving recovery', after: refresh })),
+        btn('Start', action('startVM', [id], { vm: id, okMsg: 'Starting', done: refresh })),
+        btn('Stop', action('stopVM', [id], { vm: id, confirm: { title: 'Stop VM?', body: id }, okMsg: 'Stopping', done: refresh })),
+        btn('Restart', action('restartVM', [id], { vm: id, confirm: { title: 'Restart VM?', body: id }, okMsg: 'Restarting', done: refresh })),
+        btn('Start recovery', async () => { const f = await openForm({ title: 'Start recovery mode', sub: id, submitLabel: 'Start', fields: [{ name: 'pw', label: 'Temporary root password', type: 'password' }] }); if (f) settle(await tryApi('startRecovery', id, f.pw), { okMsg: 'Start recovery', vm: id, done: refresh }); }),
+        btn('Stop recovery', action('stopRecovery', [id], { vm: id, okMsg: 'Leaving recovery', done: refresh })),
       ]),
       actionsCard('Manage', [
-        btn('Set hostname', async () => { const f = await openForm({ title: 'Set hostname', fields: [{ name: 'h', label: 'Hostname', value: v.hostname }] }); if (f && (await tryApi('setHostname', id, f.h)) !== undefined) { toast('Hostname set', null, 'ok'); refresh(); } }),
-        btn('Reset hostname', action('resetHostname', [id], { confirm: { title: 'Reset hostname?', body: id }, okMsg: 'Hostname reset', after: refresh })),
-        btn('Set root password', async () => { const f = await openForm({ title: 'Set root password', fields: [{ name: 'p', label: 'New root password', type: 'password' }] }); if (f && (await tryApi('setRootPassword', id, f.p)) !== undefined) toast('Root password set', null, 'ok'); }),
-        btn('Nameservers', async () => { const f = await openForm({ title: 'Update nameservers', submitLabel: 'Save', fields: [{ name: 'ns1', label: 'NS1', value: v.ns1 }, { name: 'ns2', label: 'NS2', value: v.ns2 }, { name: 'ns3', label: 'NS3 (optional)' }] }); if (f && (await tryApi('updateNameservers', id, f.ns1, f.ns2, f.ns3)) !== undefined) { toast('Nameservers updated', null, 'ok'); refresh(); } }),
+        btn('Set hostname', async () => { const f = await openForm({ title: 'Set hostname', fields: [{ name: 'h', label: 'Hostname', value: v.hostname }] }); if (f) settle(await tryApi('setHostname', id, f.h), { okMsg: 'Set hostname', vm: id, done: refresh }); }),
+        btn('Reset hostname', action('resetHostname', [id], { vm: id, confirm: { title: 'Reset hostname?', body: id }, okMsg: 'Hostname reset', done: refresh })),
+        btn('Set root password', async () => { const f = await openForm({ title: 'Set root password', fields: [{ name: 'p', label: 'New root password', type: 'password' }] }); if (f) settle(await tryApi('setRootPassword', id, f.p), { okMsg: 'Set root password', vm: id }); }),
+        btn('Nameservers', async () => { const f = await openForm({ title: 'Update nameservers', submitLabel: 'Save', fields: [{ name: 'ns1', label: 'NS1', value: v.ns1 }, { name: 'ns2', label: 'NS2', value: v.ns2 }, { name: 'ns3', label: 'NS3 (optional)' }] }); if (f) settle(await tryApi('updateNameservers', id, f.ns1, f.ns2, f.ns3), { okMsg: 'Update nameservers', vm: id, done: refresh }); }),
         btn('Set PTR', async () => { if (!ptrID) { toast('No IPv4 address ID', null); return; } const f = await openForm({ title: 'Set reverse DNS (PTR)', sub: (v.ipv4[0] && v.ipv4[0].address) || '', fields: [{ name: 'domain', label: 'Domain' }] }); if (f && (await tryApi('setPTR', id, ptrID, f.domain)) !== undefined) toast('PTR set', null, 'ok'); }),
         btn('Delete PTR', async () => { if (!ptrID) { toast('No IPv4 address ID', null); return; } if (!(await confirmDialog('Delete PTR?', (v.ipv4[0] && v.ipv4[0].address) || ''))) return; if ((await tryApi('deletePTR', id, ptrID)) !== undefined) toast('PTR deleted', null, 'ok'); }),
         btn('Recreate OS', () => recreateModal(id, refresh)),
@@ -386,7 +420,7 @@ async function vmDetails(id, row) {
         btn('Snapshot', () => snapshotModal(id)),
         btn('Backups', () => backupsModal(id)),
         btn('Metrics', () => metricsModal(id, v.hostname)),
-        btn('Public keys', () => vmKeysModal(id)),
+        btn('SSH keys', () => vmKeysModal(id)),
         btn('Docker', () => dockerModal(id, v.hostname)),
         btn('Actions log', async () => { const rows = (await tryApi('listActions', id)) || []; modalPanel('Actions — ' + id, table(rows, [{ key: 'id', label: 'ID', cls: 'mono' }, { key: 'name', label: 'Name' }, { label: 'State', render: (r) => statusCell(r.state) }, { label: 'Created', cls: 'mono', render: (r) => fmtTime(r.createdAt) }, { label: 'Updated', cls: 'mono', render: (r) => fmtTime(r.updatedAt) }], { empty: 'No actions.' })); }),
         sshButton(id, v.ip),
@@ -408,10 +442,11 @@ async function recreateModal(id, after) {
     fields: [
       { name: 'tpl', label: 'OS template', type: tpls.length ? 'select' : 'number', options: tpls.map((t) => ({ value: String(t.id), label: `${t.name} (${t.id})` })) },
       { name: 'pw', label: 'Root password (optional)', type: 'password' },
+      { name: 'keys', label: 'Root SSH keys (optional, one per line)', type: 'textarea', rows: 3, placeholder: 'ssh-ed25519 AAAA… user@host' },
     ] });
   if (!f) return;
   if (!(await confirmDialog('Recreate VM?', 'ALL data on ' + id + ' will be lost.'))) return;
-  if ((await tryApi('recreateVM', id, Number(f.tpl), f.pw)) !== undefined) { toast('Recreate started', null, 'ok'); if (after) after(); }
+  settle(await tryApi('recreateVM', id, Number(f.tpl), f.pw, splitLines(f.keys)), { okMsg: 'Recreate VM', vm: id, done: after });
 }
 
 async function snapshotModal(id) {
@@ -420,12 +455,12 @@ async function snapshotModal(id) {
   if (snap && snap.id) {
     body.append(infoCard('Current snapshot', [['ID', snap.id], ['Created', fmtTime(snap.createdAt)], ['Expires', fmtTime(snap.expiresAt)], ['Restore (s)', snap.restoreSeconds]]),
       h('div', { class: 'toolbar' },
-        btn('Restore', action('restoreSnapshot', [id], { confirm: { title: 'Restore snapshot?', body: 'Reverts the VM to this snapshot.' }, okMsg: 'Restoring', after: closeModal })),
+        btn('Restore', action('restoreSnapshot', [id], { vm: id, confirm: { title: 'Restore snapshot?', body: 'Reverts the VM to this snapshot.' }, okMsg: 'Restoring', after: closeModal })),
         btn('Delete', async () => { if (!(await confirmDialog('Delete snapshot?', id))) return; if ((await tryApi('deleteSnapshot', id)) !== undefined) { toast('Deleted', null, 'ok'); closeModal(); } }, 'sm danger'),
-        btn('Recreate (overwrite)', action('createSnapshot', [id], { confirm: { title: 'Overwrite snapshot?', body: 'Replaces the existing snapshot.' }, okMsg: 'Snapshot started', after: closeModal }))));
+        btn('Recreate (overwrite)', action('createSnapshot', [id], { vm: id, confirm: { title: 'Overwrite snapshot?', body: 'Replaces the existing snapshot.' }, okMsg: 'Snapshot started', after: closeModal }))));
   } else {
     body.append(h('div', { class: 'empty' }, 'No snapshot exists for this VM.'),
-      h('div', { class: 'toolbar' }, h('button', { class: 'primary', onclick: action('createSnapshot', [id], { okMsg: 'Snapshot started', after: closeModal }) }, '+ Create snapshot')));
+      h('div', { class: 'toolbar' }, h('button', { class: 'primary', onclick: action('createSnapshot', [id], { vm: id, okMsg: 'Snapshot started', after: closeModal }) }, '+ Create snapshot')));
   }
   modalPanel('Snapshot — ' + id, body);
 }
@@ -437,35 +472,79 @@ async function backupsModal(id) {
     { label: 'Size', cls: 'num', render: (r) => fmtBytes((r.sizeKB || 0) * 1024) },
     { key: 'location', label: 'Location' },
     { label: 'Created', cls: 'mono', render: (r) => fmtTime(r.createdAt) },
-    { label: '', cls: 'actions', render: (r) => btn('Restore', action('restoreBackup', [id, r.id], { confirm: { title: 'Restore backup?', body: 'Overwrites current VM state with backup #' + r.id }, okMsg: 'Restoring', after: closeModal })) },
+    { label: '', cls: 'actions', render: (r) => btn('Restore', action('restoreBackup', [id, r.id], { vm: id, confirm: { title: 'Restore backup?', body: 'Overwrites current VM state with backup #' + r.id }, okMsg: 'Restoring', after: closeModal })) },
   ], { empty: 'No backups.' }));
 }
 
-async function metricsModal(id, host) {
-  const to = new Date();
-  const from = new Date(to.getTime() - 24 * 3600 * 1000);
-  const m = await tryApi('getMetrics', id, from.toISOString(), to.toISOString());
-  if (!m) { modalPanel('Metrics — ' + id, h('div', { class: 'empty' }, 'No metrics.')); return; }
-  modalPanel('Metrics (last 24h) — ' + (host || id),
-    infoCard('Latest samples', [
-      ['CPU', (m.cpuPercent || 0).toFixed(1) + ' %'], ['RAM', fmtBytes(m.ramBytes)], ['Disk', fmtBytes(m.diskBytes)],
-      ['Incoming', fmtBytes(m.incomingBytes)], ['Outgoing', fmtBytes(m.outgoingBytes)],
-      ['Uptime', m.uptimeMS ? (m.uptimeMS / 3600000).toFixed(1) + ' h' : '—'], ['Sample at', fmtTime(m.lastSampleAt)]]));
+const METRIC_PERIODS = [['daily', 'Last 24 h'], ['weekly', 'Last 7 days'], ['monthly', 'Last 30 days'], ['6months', 'Last 6 months']];
+
+// sparkline draws one metric series as an inline SVG polyline.
+function sparkline(series) {
+  const pts = (series || []).filter((p) => Number.isFinite(p.v));
+  if (pts.length < 2) return h('span', { class: 'hint' }, 'not enough samples');
+  const W = 260, H = 36;
+  const max = Math.max(...pts.map((p) => p.v)), min = Math.min(...pts.map((p) => p.v));
+  const span = max - min || 1;
+  const d = pts.map((p, i) => `${((i / (pts.length - 1)) * W).toFixed(1)},${(H - 2 - ((p.v - min) / span) * (H - 4)).toFixed(1)}`).join(' ');
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('width', W); svg.setAttribute('height', H);
+  const line = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+  line.setAttribute('points', d); line.setAttribute('fill', 'none'); line.setAttribute('stroke', 'currentColor'); line.setAttribute('stroke-width', '1.5');
+  svg.append(line);
+  return svg;
 }
 
+async function metricsModal(id, host) {
+  const body = h('div', {});
+  const load = async (period) => {
+    clear(body).append(h('div', { class: 'toolbar' }, h('div', { class: 'seg' },
+      ...METRIC_PERIODS.map(([p, label]) => h('button', { class: p === period ? 'on' : '', onclick: () => load(p) }, label)))));
+    const m = await tryApi('getMetrics', id, period);
+    if (!m || !m.samples) { body.append(h('div', { class: 'empty' }, 'No metrics for this period.')); return; }
+    body.append(
+      infoCard(`Latest sample · ${m.resolution || '—'} resolution · ${m.samples} points`, [
+        ['CPU', `${(m.cpuPercent || 0).toFixed(1)} % avg · ${(m.cpuMaxPercent || 0).toFixed(1)} % peak`],
+        ['CPU throttled', (m.cpuThrottledPercent || 0).toFixed(1) + ' %'],
+        ['RAM', fmtBytes(m.ramBytes) + (m.ramTotalBytes ? ' of ' + fmtBytes(m.ramTotalBytes) : '')], ['Disk', fmtBytes(m.diskBytes)],
+        ['Incoming', fmtBytes(m.incomingBytes)], ['Outgoing', fmtBytes(m.outgoingBytes)],
+        ['Uptime', m.uptimeMS ? (m.uptimeMS / 3600000).toFixed(1) + ' h' : '—'], ['Sample at', fmtTime(m.lastSampleAt)]]),
+      infoCard('Trend', [
+        ['CPU', sparkline(m.cpuSeries)], ['RAM', sparkline(m.ramSeries)], ['Disk', sparkline(m.diskSeries)],
+        ['Net in', sparkline(m.netInSeries)], ['Net out', sparkline(m.netOutSeries)]]));
+  };
+  modalPanel('Metrics — ' + (host || id), body);
+  await load('daily');
+}
+
+const splitLines = (text) => String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+// Root SSH keys live on the VM itself (the account-level key store and its
+// "attach" call were retired by the API).
 async function vmKeysModal(id) {
-  const attached = (await tryApi('listVMPublicKeys', id)) || [];
+  const keys = (await tryApi('listVMSSHKeys', id)) || [];
+  const reopen = () => { closeModal(); vmKeysModal(id); };
   const body = h('div', {},
-    h('div', { class: 'toolbar' }, h('button', { class: 'primary', onclick: async () => {
-      const all = (await tryApi('listPublicKeys')) || [];
-      if (!all.length) { toast('No stored keys — add some in Public Keys tab', null); return; }
-      const f = await openForm({ title: 'Attach public keys', sub: 'VM ' + id, submitLabel: 'Attach',
-        fields: [{ name: 'ids', label: 'Keys', type: 'checklist', value: attached.map((k) => k.id), options: all.map((k) => ({ value: k.id, label: `${k.name} (${k.id})` })) }] });
-      if (!f) return;
-      if ((await tryApi('attachPublicKeys', id, (f.ids || []).map(Number))) !== undefined) { toast('Keys attached', null, 'ok'); closeModal(); vmKeysModal(id); }
-    } }, '+ Attach keys')),
-    table(attached, [{ key: 'id', label: 'ID', cls: 'mono' }, { key: 'name', label: 'Name' }], { empty: 'No keys attached.' }));
-  modalPanel('Public keys — VM ' + id, body);
+    h('div', { class: 'toolbar' },
+      h('button', { class: 'primary', onclick: async () => {
+        const stored = (await quietApi('listPublicKeys')) || [];
+        const fields = [{ name: 'keys', label: 'Public keys (OpenSSH format, one per line)', type: 'textarea', rows: 4, placeholder: 'ssh-ed25519 AAAA… user@host' }];
+        if (stored.length) fields.push({ name: 'stored', label: 'Or pick from the account key store', type: 'checklist', value: [], options: stored.map((k) => ({ value: k.id, label: `${k.name} (${k.id})` })) });
+        const f = await openForm({ title: 'Add root SSH keys', sub: 'VM ' + id, wide: true, submitLabel: 'Add', fields });
+        if (!f) return;
+        const picked = new Set((f.stored || []).map(String));
+        const add = [...splitLines(f.keys), ...stored.filter((k) => picked.has(String(k.id))).map((k) => k.key)].filter(Boolean);
+        if (!add.length) { toast('Nothing to add', 'Paste at least one public key.'); return; }
+        if ((await tryApi('addVMSSHKeys', id, add)) !== undefined) { toast('SSH keys added', null, 'ok'); reopen(); }
+      } }, '+ Add keys')),
+    table(keys, [
+      { key: 'name', label: 'Name' }, { key: 'type', label: 'Type', cls: 'mono' },
+      { label: 'Key', cls: 'mono', render: (k) => (k.key || '').slice(0, 56) + ((k.key || '').length > 56 ? '…' : '') },
+      { label: '', cls: 'actions', render: (k) => btn('Remove', async () => {
+        if (!(await confirmDialog('Remove SSH key?', k.name || k.key.slice(0, 60)))) return;
+        if ((await tryApi('removeVMSSHKeys', id, [k.key])) !== undefined) { toast('SSH key removed', null, 'ok'); reopen(); }
+      }, 'sm danger') },
+    ], { empty: 'No root SSH keys on this VM.' }));
+  modalPanel('Root SSH keys — VM ' + id, body);
 }
 
 async function dockerModal(id, host) {
@@ -475,13 +554,13 @@ async function dockerModal(id, host) {
     { label: 'State', render: (r) => statusCell(r.state) },
     { key: 'services', label: 'Services', cls: 'num' },
     { label: '', cls: 'actions', render: (r) => h('span', {},
-      btn('Start', action('startDockerProject', [id, r.name], { okMsg: 'Starting', after: () => { closeModal(); dockerModal(id, host); } })),
-      btn('Stop', action('stopDockerProject', [id, r.name], { okMsg: 'Stopping', after: () => { closeModal(); dockerModal(id, host); } })),
-      btn('Restart', action('restartDockerProject', [id, r.name], { okMsg: 'Restarting' })),
-      btn('Update', action('updateDockerProject', [id, r.name], { okMsg: 'Updating' })),
+      btn('Start', action('startDockerProject', [id, r.name], { vm: id, okMsg: 'Starting', after: () => { closeModal(); dockerModal(id, host); } })),
+      btn('Stop', action('stopDockerProject', [id, r.name], { vm: id, okMsg: 'Stopping', after: () => { closeModal(); dockerModal(id, host); } })),
+      btn('Restart', action('restartDockerProject', [id, r.name], { vm: id, okMsg: 'Restarting' })),
+      btn('Update', action('updateDockerProject', [id, r.name], { vm: id, okMsg: 'Updating' })),
       btn('Containers', async () => { const cs = (await tryApi('listDockerContainers', id, r.name)) || []; modalPanel('Containers — ' + r.name, table(cs, [{ key: 'name', label: 'Name' }, { key: 'image', label: 'Image', cls: 'mono' }, { label: 'State', render: (x) => statusCell(x.state) }, { key: 'status', label: 'Status' }, { label: 'Ports', cls: 'mono', render: (x) => (x.ports || []).join(', ') }], { empty: 'No containers.' })); }),
       btn('Logs', async () => { const lines = (await tryApi('getDockerLogs', id, r.name)) || []; modalPanel('Logs — ' + r.name, h('pre', { class: 'rawjson' }, lines.join('\n') || '(empty)')); }),
-      btn('Down', action('downDockerProject', [id, r.name], { confirm: { title: 'Bring project down?', body: r.name }, okMsg: 'Down', after: () => { closeModal(); dockerModal(id, host); } }), 'sm danger')) },
+      btn('Down', action('downDockerProject', [id, r.name], { vm: id, confirm: { title: 'Bring project down?', body: r.name }, okMsg: 'Down', after: () => { closeModal(); dockerModal(id, host); } }), 'sm danger')) },
   ], { empty: 'No Docker projects on this VM.' }));
   modalPanel('Docker — ' + (host || id), body);
 }
@@ -500,9 +579,12 @@ VIEWS.firewalls = async function (view) {
   ], { onRow: (r) => firewallDetails(r.id), empty: 'No firewall groups.' }));
 };
 async function firewallDetails(id) {
-  const view = clear($('#view')); crumb('Firewalls', id);
+  const token = ++renderToken;
   const g = await apiCall('getFirewall', id);
-  const refresh = () => firewallDetails(id);
+  if (token !== renderToken) return;
+  const view = clear($('#view')); crumb('Firewalls', id);
+  App.detail = 'fw:' + id;
+  const refresh = () => { if (App.detail === 'fw:' + id) firewallDetails(id); };
   view.append(backLink('firewalls'),
     h('div', { class: 'detail' },
       infoCard(g.name || ('Firewall ' + id), [['ID', g.id], ['Synced', g.isSynced ? 'yes' : 'no'], ['Created', fmtTime(g.createdAt)]]),
@@ -523,8 +605,9 @@ async function firewallDetails(id) {
           if (!f) return;
           if ((await tryApi('createFirewallRule', id, f.protocol, f.port, f.source, f.detail)) !== undefined) { toast('Rule added', null, 'ok'); refresh(); }
         }),
-        btn('Attach to VM', async () => { const vms = (await tryApi('listVMs')) || []; const f = await openForm({ title: 'Attach firewall to VM', fields: [{ name: 'vm', label: 'VM', type: 'select', options: vms.map((v) => ({ value: v.id, label: `${v.hostname} (${v.id})` })) }] }); if (f && (await tryApi('attachFirewall', id, f.vm)) !== undefined) toast('Attached', null, 'ok'); }),
-        btn('Detach from VM', async () => { const vms = (await tryApi('listVMs')) || []; const f = await openForm({ title: 'Detach firewall from VM', fields: [{ name: 'vm', label: 'VM', type: 'select', options: vms.map((v) => ({ value: v.id, label: `${v.hostname} (${v.id})` })) }] }); if (f && (await tryApi('detachFirewall', id, f.vm)) !== undefined) toast('Detached', null, 'ok'); }),
+        btn('Attach to VM', async () => { const vms = (await tryApi('listVMs')) || []; const f = await openForm({ title: 'Attach firewall to VM', fields: [{ name: 'vm', label: 'VM', type: 'select', options: vms.map((v) => ({ value: v.id, label: `${v.hostname} (${v.id})` })) }] }); if (f) settle(await tryApi('attachFirewall', id, f.vm), { okMsg: 'Attach firewall', vm: f.vm, done: refresh }); }),
+        btn('Detach from VM', async () => { const vms = (await tryApi('listVMs')) || []; const f = await openForm({ title: 'Detach firewall from VM', fields: [{ name: 'vm', label: 'VM', type: 'select', options: vms.map((v) => ({ value: v.id, label: `${v.hostname} (${v.id})` })) }] }); if (f) settle(await tryApi('detachFirewall', id, f.vm), { okMsg: 'Detach firewall', vm: f.vm, done: refresh }); }),
+        btn('Sync to VMs', action('syncFirewall', [id], { confirm: { title: 'Sync firewall?', body: 'Re-applies these rules to every VM this group is assigned to.' }, okMsg: 'Sync requested', after: refresh })),
         btn('Delete firewall', async () => { if (!(await confirmDialog('Delete firewall?', g.name))) return; if ((await tryApi('deleteFirewall', id)) !== undefined) { toast('Deleted', g.name, 'ok'); switchTab('firewalls'); } }, 'sm danger'),
       ]),
       rawCard(g.raw)));
@@ -536,7 +619,8 @@ VIEWS.pubkeys = async function (view) {
   view.append(h('div', { class: 'toolbar' }, h('button', { class: 'primary', onclick: async () => {
     const f = await openForm({ title: 'Add public key', wide: true, submitLabel: 'Add', fields: [{ name: 'name', label: 'Name', placeholder: 'my-laptop' }, { name: 'key', label: 'Public key', type: 'textarea', rows: 4, placeholder: 'ssh-ed25519 AAAA… user@host' }] });
     if (f && (await tryApi('createPublicKey', f.name, f.key)) !== undefined) { toast('Key added', f.name, 'ok'); renderTab(); }
-  } }, '+ Add public key')));
+  } }, '+ Add public key'),
+  h('span', { class: 'hint' }, 'Account-level key store — deprecated by the API. Root keys are now managed per VM: Virtual Machines → a VM → SSH keys.')));
   const rows = await apiCall('listPublicKeys');
   view.append(table(rows, [
     { key: 'id', label: 'ID', cls: 'mono' }, { key: 'name', label: 'Name' },

@@ -24,7 +24,7 @@ function loadApiUI(stubs = {}) {
   };
   const names = Object.keys(deps);
   const factory = new Function(...names,
-    read('api-ui.js') + '\nreturn { labelize, fieldsOf, formFieldFor, coerceValues, prefillFromContext, sectionParams, missingContext, contextOf, runOperation, renderSection, renderProduct, ProductState, Catalog, loadCatalog };');
+    read('api-ui.js') + '\nreturn { labelize, fieldsOf, formFieldFor, coerceValues, prefillFromContext, sectionParams, missingContext, contextOf, runOperation, renderSection, renderProduct, ProductState, Catalog, loadCatalog, pendingAction, followAction, SectionEditors };');
   return factory(...names.map((n) => deps[n]));
 }
 
@@ -59,8 +59,8 @@ async function runnableUI({ formValues = {}, confirmed = true, apiResult = { ok:
 const collector = () => ({ nodeType: 1, children: [], append(...n) { this.children.push(...n); } });
 
 function loadProductTabs() {
-  const factory = new Function('fmtTime', 'statusCell', 'fmtMoneyCents', read('product-views.js') + '\nreturn PRODUCT_TABS;');
-  return factory((v) => String(v), (v) => v, (v) => String(v));
+  const factory = new Function('fmtTime', 'statusCell', 'fmtMoneyCents', 'fmtBytes', read('product-views.js') + '\nreturn PRODUCT_TABS;');
+  return factory((v) => String(v), (v) => v, (v) => String(v), (v) => String(v));
 }
 
 const ui = loadApiUI();
@@ -231,6 +231,27 @@ test('curated sections wire a solid majority of every product surface', () => {
   }
 });
 
+test('curated controls never call an operation the API has superseded', () => {
+  for (const tab of PRODUCT_TABS) {
+    const names = [...(tab.contexts || []).map((c) => c.list)];
+    for (const sec of tab.sections) names.push(sec.list, ...(sec.toolbarOps || []).map((t) => t.op), ...(sec.rowOps || []).map((r) => r.op));
+    for (const name of names.filter(Boolean)) {
+      const op = findOperation(name);
+      assert.ok(!op.replacedBy, `${tab.id}: ${name} is deprecated — wire ${op.replacedBy} instead`);
+    }
+  }
+});
+
+test('the bespoke VPS screens use the live VPS endpoints', () => {
+  const renderer = read('renderer.js');
+  for (const gone of ['attachPublicKeys', 'listVMPublicKeys']) {
+    assert.ok(!renderer.includes(gone), 'renderer still calls the removed ' + gone);
+  }
+  for (const used of ['listVMSSHKeys', 'addVMSSHKeys', 'removeVMSSHKeys', 'syncFirewall']) {
+    assert.ok(renderer.includes(`'${used}'`), 'renderer should call ' + used);
+  }
+});
+
 test('the bespoke VPS tabs still own the VPS surface', () => {
   const renderer = read('renderer.js');
   for (const view of ['VIEWS.vms', 'VIEWS.firewalls', 'VIEWS.pubkeys', 'VIEWS.dashboard', 'VIEWS.console', 'VIEWS.ops']) {
@@ -312,6 +333,72 @@ test('a create with form input is not double-prompted', async () => {
   await ui.runOperation('vpsCreatePublicKeyV1');
   assert.equal(seen.confirms.length, 0, 'submitting the form is the confirmation');
   assert.equal(seen.calls.length, 1);
+});
+
+test('an optional flag left alone is not sent', async () => {
+  // PATCHing a webhook URL must not also send `enabled: false`.
+  const op = findOperation('ecommerceUpdateAnEcommerceWebhookV1');
+  const enabled = op.body.fields.find((f) => f.name === 'enabled');
+  const field = ui.formFieldFor(enabled, undefined);
+  assert.equal(field.type, 'select', 'optional booleans are tri-state');
+  assert.equal(field.value, '', 'and start as "leave unchanged"');
+  const base = { store_id: 's', endpoint_id: 'e', url: 'https://x.test/hook' };
+  assert.ok(!('enabled' in ui.coerceValues(op, { ...base, enabled: '' })));
+  assert.equal(ui.coerceValues(op, { ...base, enabled: 'false' }).enabled, false);
+  assert.equal(ui.coerceValues(op, { ...base, enabled: 'true' }).enabled, true);
+  assert.equal(ui.formFieldFor(enabled, false).value, 'false', 'a prefilled value is kept');
+});
+
+test('a queued operation is followed to the end of its job', async () => {
+  const { ui, seen } = await runnableUI({
+    formValues: { version: '8.3' },
+    api: (method) => (method === 'waitForJob' ? { id: 'j1', status: 'failed', error: { message: 'boom' } } : { job_id: 'j1' }),
+  });
+  let refreshed = 0;
+  await ui.runOperation('hostingUpdatePHPVersionV2', { prefill: { username: 'u', domain: 'd.test' }, onDone: () => { refreshed++; } });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(seen.calls.map((c) => c[0]), ['hostingUpdatePHPVersionV2', 'waitForJob']);
+  assert.deepEqual(seen.calls[1], ['waitForJob', 'j1']);
+  assert.match(seen.toasts[0].body, /Queued/);
+  assert.equal(seen.toasts[1].kind, 'err', 'a failed job is reported as a failure');
+  assert.match(seen.toasts[1].body, /boom/);
+  assert.equal(refreshed, 1, 'the list refreshes once the job has finished');
+});
+
+test('a started VPS action is followed until it is final', async () => {
+  const { ui, seen } = await runnableUI({
+    api: (method) => (method === 'waitForAction' ? { id: 77, name: 'restart', state: 'error' } : { id: 77, name: 'restart', state: 'created' }),
+  });
+  let refreshed = 0;
+  await ui.runOperation('vpsRestartVirtualMachineV1', { prefill: { virtualMachineId: 5 }, onDone: () => { refreshed++; } });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(seen.calls[1], ['waitForAction', 5, 77]);
+  assert.match(seen.toasts[0].body, /action #77 \(created\)/);
+  assert.equal(seen.toasts[1].kind, 'err', 'a failed action is reported as a failure');
+  assert.equal(refreshed, 1, 'the screen refreshes when the action has ended, not before');
+  assert.equal(seen.panels.length, 0, 'the raw action record is not shown as a result panel');
+});
+
+test('only an unfinished action record is followed', () => {
+  assert.ok(ui.pendingAction({ id: 1, name: 'x', state: 'started' }));
+  for (const done of ['success', 'error', 'cancelled']) assert.equal(ui.pendingAction({ id: 1, state: done }), null);
+  assert.equal(ui.pendingAction({ id: 0, state: 'created' }), null, 'no id, nothing to poll');
+  assert.equal(ui.pendingAction({ message: 'ok' }), null);
+  assert.equal(ui.pendingAction(null), null);
+});
+
+test('a section editor replaces the generic table with the loaded rows', async () => {
+  const { ui, seen } = await runnableUI({ api: () => [{ name: '@', type: 'A', ttl: 300, records: [{ content: '1.2.3.4' }] }] });
+  const tab = tabById('dns');
+  const sec = tab.sections.find((s) => s.id === 'zone');
+  assert.equal(sec.editor, 'dnsZone');
+  Object.assign(ui.contextOf('DNS'), { domain: 'example.com' });
+  let got = null;
+  ui.SectionEditors.dnsZone = (_view, ctx) => { got = ctx; };
+  await ui.renderSection(collector(), tab, sec);
+  assert.equal(got.rows.length, 1);
+  assert.deepEqual(got.params, { domain: 'example.com' });
+  assert.equal(seen.tables.length, 0, 'the editor owns the screen');
 });
 
 test('a cancelled form runs nothing', async () => {
@@ -536,28 +623,25 @@ test('the product screen loads its context picker before its sections', async ()
   assert.equal(ui.contextOf('DNS').domain, 'example.com', 'the pick becomes the context');
 });
 
-test('the Horizons screen lists websites and acts on them by website_id', async () => {
-  // Horizons answers with a bare array and takes no page parameter, and its
-  // per-site operations are keyed by website_id — not the id the rest of the
-  // API uses.
-  const site = {
-    website_id: 'w-1', description: 'Coffee shop landing page', status: 'active',
-    domain: null, created_at: '2026-01-15T10:30:45Z', website_url: 'https://horizons.hostinger.com/w-1',
-  };
-  const { ui, seen } = await runnableUI({ api: () => [site] });
-  const tab = tabById('horizons');
-  const sec = tab.sections.find((s) => s.id === 'websites');
-  await ui.renderSection(collector(), tab, sec);
-  assert.deepEqual(seen.calls[0], ['listAll', 'horizonsGetWebsiteListV1', {}]);
-  assert.equal(seen.tables[0].rows.length, 1);
-  for (const r of sec.rowOps) assert.deepEqual(r.params(site), { websiteId: 'w-1' }, r.op + ' passes the website id');
+test('the GPU screen lists instances and scopes services to the picked one', async () => {
+  const inst = { id: 11, name: 'trainer', status: 'running', pool: { name: 'A100' }, pool_instance: { name: '1x' } };
+  const { ui, seen } = await runnableUI({ api: () => [inst] });
+  const tab = tabById('gpu');
+  const instances = tab.sections.find((s) => s.id === 'instances');
+  await ui.renderSection(collector(), tab, instances);
+  assert.deepEqual(seen.calls[0], ['listAll', 'gpuGetInstancesV1', {}]);
+  for (const r of instances.rowOps) assert.deepEqual(r.params(inst), { instanceId: 11 }, r.op + ' passes the instance id');
+
+  Object.assign(ui.contextOf('GPU'), { instanceId: 11 });
+  await ui.renderSection(collector(), tab, tab.sections.find((s) => s.id === 'services'));
+  assert.deepEqual(seen.calls[1], ['listAll', 'gpuGetExposedServicesV1', { instanceId: 11 }]);
 });
 
 /* -------------------------------------------------------------- wiring --- */
 
 test('the renderer loads the engine and the descriptors before itself', () => {
   const html = read('index.html');
-  const order = ['api-ui.js', 'product-views.js', 'renderer.js'].map((f) => html.indexOf(f));
+  const order = ['api-ui.js', 'product-views.js', 'dns-editor.js', 'renderer.js'].map((f) => html.indexOf(f));
   assert.ok(order.every((i) => i > 0), 'every renderer script is loaded');
   assert.deepEqual(order.slice().sort((a, b) => a - b), order, 'scripts load in dependency order');
 });

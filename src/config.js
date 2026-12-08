@@ -28,10 +28,27 @@ function sharedTuiPath() {
 function deepMerge(base, over) {
   const out = Array.isArray(base) ? base.slice() : { ...base };
   for (const k of Object.keys(over || {})) {
+    // Never let a config key reach the prototype chain.
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
     if (over[k] && typeof over[k] === 'object' && !Array.isArray(over[k])) out[k] = deepMerge(base[k] || {}, over[k]);
     else if (over[k] !== undefined) out[k] = over[k];
   }
   return out;
+}
+
+// checkBaseURL accepts https URLs, plus plain http for a local mock server.
+// Blank means "use the default". Throws on anything else.
+function checkBaseURL(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return DEFAULT_BASE;
+  let u;
+  try { u = new URL(raw); } catch { throw new Error('API base URL is not a valid URL: ' + raw); }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && local)) {
+    throw new Error('API base URL must use https (http is allowed for localhost only)');
+  }
+  if (u.username || u.password) throw new Error('API base URL must not contain credentials');
+  return raw.replace(/\/+$/, '');
 }
 
 class ConfigStore {
@@ -87,9 +104,16 @@ class ConfigStore {
   }
 
   save(partial) {
-    this.data = deepMerge(this.data, partial || {});
+    const next = deepMerge(this.data, partial || {});
+    // The bearer token is sent to whatever base URL is configured, so a bad
+    // value here would hand the token to another host (or send it in clear).
+    if (!next.api || typeof next.api !== 'object') next.api = {};
+    next.api.base_url = checkBaseURL(next.api.base_url);
+    this.data = next;
     fs.mkdirSync(path.dirname(this.writePath), { recursive: true });
     fs.writeFileSync(this.writePath, JSON.stringify(this.data, null, 2), { mode: 0o600 });
+    // `mode` only applies when the file is created; tighten an existing one too.
+    try { fs.chmodSync(this.writePath, 0o600); } catch { /* not supported on this filesystem */ }
     this.loadedFrom = this.writePath;
     return true;
   }
@@ -103,4 +127,4 @@ class ConfigStore {
   }
 }
 
-module.exports = { ConfigStore, DEFAULT_BASE };
+module.exports = { ConfigStore, DEFAULT_BASE, checkBaseURL };

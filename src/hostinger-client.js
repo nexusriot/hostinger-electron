@@ -3,20 +3,39 @@
 // Hostinger API client — a JS port of the Go `internal/hostinger` package.
 // Same shape-tolerant decoders, same OpenAPI-aligned endpoints and quirks
 // (VM uses `state`; memory/disk are MB; snapshot is singular per VM; hostname /
-// root-password use PUT; PTR needs the IPv4 address ID; metrics needs
-// date_from/date_to). Bearer auth; retries on 429/5xx. Only network seam.
+// root-password use PUT; PTR needs the IPv4 address ID; metrics v2 takes a
+// trailing `period`; root SSH keys are managed per VM). Bearer auth. `429` is
+// always retried (honouring Retry-After); `5xx` and network failures are
+// retried only for idempotent verbs, so a POST that may already have been
+// processed (a purchase, a send) is never repeated. Only network seam.
 
 const { OPERATIONS, findOperation, SPEC_VERSION, BASE_URL } = require('./api-catalog');
 
 const DEFAULT_BASE = BASE_URL;
 // Page size asked for wherever the API accepts `per_page` (its documented max).
 const PAGE_SIZE = 100;
+const MAX_RETRIES = 3;
+const REQUEST_TIMEOUT_MS = 20000;
+// Longest Retry-After the client will sit out before giving the error back.
+const MAX_RETRY_AFTER_MS = 15000;
+// Verbs that are safe to repeat after a failure whose outcome is unknown.
+const IDEMPOTENT = new Set(['GET', 'HEAD', 'PUT', 'DELETE']);
+// Metrics v2 trailing ranges (and their resolution): daily 5m, weekly/monthly 1h, 6months 1d.
+const METRIC_PERIODS = ['daily', 'weekly', 'monthly', '6months'];
+// A VPS action is finished once it reaches one of these states.
+const ACTION_FINAL = ['success', 'error', 'cancelled'];
+// How long a rate-limit reading stays meaningful: the API counts per minute.
+const RATE_WINDOW_MS = 60000;
 
 class HError extends Error {
-  constructor(message, status, method, path) {
+  constructor(message, status, method, path, extra) {
     super(message);
     this.name = 'HError';
     this.status = status; this.method = method; this.path = path;
+    // correlationId identifies the request in Hostinger's logs (quote it to
+    // support); errors is the per-field map a 422 carries.
+    this.correlationId = (extra && extra.correlationId) || '';
+    this.errors = (extra && extra.errors) || null;
   }
 }
 
@@ -24,6 +43,26 @@ class HostingerClient {
   constructor({ tokenProvider, baseURLProvider }) {
     this._token = tokenProvider;
     this._base = baseURLProvider;
+    this._rate = null;
+    this._sleep = sleep;   // seam for tests
+  }
+
+  // rateLimit is the budget the API reported on the most recent response:
+  // `{ limit, remaining, at }` (requests per minute, epoch ms), or null before
+  // the first authenticated answer.
+  get rateLimit() { return this._rate ? { ...this._rate } : null; }
+
+  _noteRate(resp) {
+    const limit = parseInt(headerOf(resp, 'x-ratelimit-limit'), 10);
+    const remaining = parseInt(headerOf(resp, 'x-ratelimit-remaining'), 10);
+    if (Number.isFinite(limit) && Number.isFinite(remaining)) this._rate = { limit, remaining, at: Date.now() };
+  }
+
+  // _pace slows a multi-page walk down once the budget runs low, to the rate
+  // the limit allows, instead of racing into a 429 (and, repeated, an IP block).
+  async _pace() {
+    const wait = paceDelayMS(this._rate);
+    if (wait > 0) await this._sleep(wait);
   }
   get token() { return (this._token() || '').trim(); }
   get baseURL() { return ((this._base() || '').trim() || DEFAULT_BASE).replace(/\/+$/, ''); }
@@ -38,21 +77,33 @@ class HostingerClient {
       headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    const maxRetries = 3;
+    const canRepeat = IDEMPOTENT.has(method);
     let lastErr = null;
-    for (let attempt = 0; attempt < maxRetries; attempt++) {
-      if (attempt > 0) await sleep(500 * (1 << (attempt - 1)));
+    let wait = 0;
+    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      if (attempt > 0) await sleep(wait || 500 * (1 << (attempt - 1)));
+      wait = 0;
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 20000);
+      const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
       opts.signal = ctrl.signal;
-      let resp;
-      try { resp = await fetch(url, opts); }
-      catch (e) { clearTimeout(timer); lastErr = new HError('http: ' + e.message, 0, method, path); continue; }
+      let resp, text;
+      try { resp = await fetch(url, opts); text = await resp.text(); }
+      catch (e) {
+        clearTimeout(timer);
+        const why = e && e.name === 'AbortError' ? `timed out after ${REQUEST_TIMEOUT_MS / 1000}s` : (e && e.message) || 'network error';
+        lastErr = new HError(`http ${method} ${path}: ${why}`, 0, method, path);
+        // The request may have reached the server: only repeat what is safe to.
+        if (canRepeat) continue;
+        throw lastErr;
+      }
       clearTimeout(timer);
-      const text = await resp.text();
+      this._noteRate(resp);
       if (resp.status < 200 || resp.status >= 300) {
-        const err = new HError(`api ${method} ${path} => ${resp.status}: ${text.trim().slice(0, 300)}`, resp.status, method, path);
-        if (resp.status === 429 || resp.status >= 500) { lastErr = err; continue; }
+        const err = apiError(method, path, resp.status, text, headerOf(resp, 'x-correlation-id'));
+        // 429 means the request was refused before it ran, so any verb may
+        // retry it; a 5xx says nothing about what the server already did.
+        if (resp.status === 429) { lastErr = err; wait = retryAfterMS(headerOf(resp, 'retry-after')); continue; }
+        if (resp.status >= 500 && canRepeat) { lastErr = err; continue; }
         throw err;
       }
       if (!text) return null;
@@ -63,28 +114,29 @@ class HostingerClient {
 
   // ===== Virtual machines =====
   async listVMs() { return (await this._listPaged('/api/vps/v1/virtual-machines')).map(decodeVM); }
-  async getVM(id) { return decodeSingle(await this._do('GET', '/api/vps/v1/virtual-machines/' + id), decodeVM); }
-  async startVM(id) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${id}/start`)); }
-  async stopVM(id) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${id}/stop`)); }
-  async restartVM(id) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${id}/restart`)); }
-  async startRecovery(id, rootPassword) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${id}/recovery`, { root_password: rootPassword })); }
-  async stopRecovery(id) { return decodeAction(await this._do('DELETE', `/api/vps/v1/virtual-machines/${id}/recovery`)); }
-  async recreateVM(id, templateID, password) {
+  async getVM(id) { return decodeSingle(await this._do('GET', `/api/vps/v1/virtual-machines/${seg(id)}`), decodeVM); }
+  async startVM(id) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${seg(id)}/start`)); }
+  async stopVM(id) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${seg(id)}/stop`)); }
+  async restartVM(id) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${seg(id)}/restart`)); }
+  async startRecovery(id, rootPassword) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${seg(id)}/recovery`, { root_password: rootPassword })); }
+  async stopRecovery(id) { return decodeAction(await this._do('DELETE', `/api/vps/v1/virtual-machines/${seg(id)}/recovery`)); }
+  async recreateVM(id, templateID, password, sshKeys) {
     const body = { template_id: Number(templateID) };
     if (password) body.password = password;
-    return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${id}/recreate`, body));
+    if (cleanKeys(sshKeys).length) body.ssh_keys = cleanKeys(sshKeys);
+    return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${seg(id)}/recreate`, body));
   }
-  setRootPassword(id, password) { return this._do('PUT', `/api/vps/v1/virtual-machines/${id}/root-password`, { password }); }
-  setHostname(id, hostname) { return this._do('PUT', `/api/vps/v1/virtual-machines/${id}/hostname`, { hostname }); }
-  resetHostname(id) { return this._do('DELETE', `/api/vps/v1/virtual-machines/${id}/hostname`); }
-  setPTR(id, ipAddressID, domain) { return this._do('POST', `/api/vps/v1/virtual-machines/${id}/ptr/${ipAddressID}`, { domain }); }
-  deletePTR(id, ipAddressID) { return this._do('DELETE', `/api/vps/v1/virtual-machines/${id}/ptr/${ipAddressID}`); }
+  setRootPassword(id, password) { return this._do('PUT', `/api/vps/v1/virtual-machines/${seg(id)}/root-password`, { password }); }
+  setHostname(id, hostname) { return this._do('PUT', `/api/vps/v1/virtual-machines/${seg(id)}/hostname`, { hostname }); }
+  resetHostname(id) { return this._do('DELETE', `/api/vps/v1/virtual-machines/${seg(id)}/hostname`); }
+  setPTR(id, ipAddressID, domain) { return this._do('POST', `/api/vps/v1/virtual-machines/${seg(id)}/ptr/${seg(ipAddressID)}`, { domain }); }
+  deletePTR(id, ipAddressID) { return this._do('DELETE', `/api/vps/v1/virtual-machines/${seg(id)}/ptr/${seg(ipAddressID)}`); }
   async updateNameservers(id, ns1, ns2, ns3) {
     const body = { ns1, ns2 };
     if (ns3) body.ns3 = ns3;
-    return decodeAction(await this._do('PUT', `/api/vps/v1/virtual-machines/${id}/nameservers`, body));
+    return decodeAction(await this._do('PUT', `/api/vps/v1/virtual-machines/${seg(id)}/nameservers`, body));
   }
-  setPanelPassword(id, password) { return this._do('PUT', `/api/vps/v1/virtual-machines/${id}/panel-password`, { password }); }
+  setPanelPassword(id, password) { return this._do('PUT', `/api/vps/v1/virtual-machines/${seg(id)}/panel-password`, { password }); }
   // purchaseVM SPENDS REAL MONEY. setup = {templateID, dataCenterID, postInstallScriptID?, password?, hostname?, installMonarx?, enableBackups?, ns1?, ns2?}
   async purchaseVM(itemID, paymentMethodID, setup) {
     const body = { item_id: itemID, setup: vmSetupBody(setup) };
@@ -93,94 +145,109 @@ class HostingerClient {
     return isObj(r) && isObj(r.data) ? r.data : asObj(r);
   }
   // setupVM provisions an already-purchased (unconfigured) VM.
-  async setupVM(id, setup) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${id}/setup`, vmSetupBody(setup))); }
+  async setupVM(id, setup) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${seg(id)}/setup`, vmSetupBody(setup))); }
 
   // snapshot (singular, one per VM) — returns null if none (404)
   async getSnapshot(vmID) {
     let resp;
-    try { resp = await this._do('GET', `/api/vps/v1/virtual-machines/${vmID}/snapshot`); }
+    try { resp = await this._do('GET', `/api/vps/v1/virtual-machines/${seg(vmID)}/snapshot`); }
     catch (e) { if (e.status === 404) return null; throw e; }
     return decodeSingle(resp, decodeSnapshot);
   }
-  createSnapshot(vmID) { return this._do('POST', `/api/vps/v1/virtual-machines/${vmID}/snapshot`); }
-  deleteSnapshot(vmID) { return this._do('DELETE', `/api/vps/v1/virtual-machines/${vmID}/snapshot`); }
-  async restoreSnapshot(vmID) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${vmID}/snapshot/restore`)); }
+  createSnapshot(vmID) { return this._do('POST', `/api/vps/v1/virtual-machines/${seg(vmID)}/snapshot`); }
+  deleteSnapshot(vmID) { return this._do('DELETE', `/api/vps/v1/virtual-machines/${seg(vmID)}/snapshot`); }
+  async restoreSnapshot(vmID) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${seg(vmID)}/snapshot/restore`)); }
 
   // backups
-  async listBackups(vmID) { return extractItems(await this._do('GET', `/api/vps/v1/virtual-machines/${vmID}/backups`)).map(decodeBackup); }
-  async restoreBackup(vmID, backupID) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${vmID}/backups/${backupID}/restore`)); }
+  async listBackups(vmID) { return extractItems(await this._do('GET', `/api/vps/v1/virtual-machines/${seg(vmID)}/backups`)).map(decodeBackup); }
+  async restoreBackup(vmID, backupID) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${seg(vmID)}/backups/${seg(backupID)}/restore`)); }
 
-  // metrics — from/to are ISO strings
-  async getMetrics(vmID, fromISO, toISO) {
-    const q = `date_from=${encodeURIComponent(fromISO)}&date_to=${encodeURIComponent(toISO)}`;
-    let resp = await this._do('GET', `/api/vps/v1/virtual-machines/${vmID}/metrics?${q}`);
-    if (isObj(resp) && isObj(resp.data)) resp = resp.data;
-    return decodeMetrics(asObj(resp));
+  // metrics (v2) — `period` is a trailing range: daily | weekly | monthly | 6months.
+  async getMetrics(vmID, period) {
+    const p = METRIC_PERIODS.includes(period) ? period : 'daily';
+    return decodeMetrics(unwrapObj(await this._do('GET', `/api/vps/v2/virtual-machines/${seg(vmID)}/metrics?period=${p}`)));
   }
 
   // actions
-  async getAction(vmID, actionID) { return decodeAction(await this._do('GET', `/api/vps/v1/virtual-machines/${vmID}/actions/${actionID}`)); }
-  async listActions(vmID) { return (await this._listPaged(`/api/vps/v1/virtual-machines/${vmID}/actions`)).map(decodeActionRecord); }
+  async getAction(vmID, actionID) { return decodeAction(await this._do('GET', `/api/vps/v1/virtual-machines/${seg(vmID)}/actions/${seg(actionID)}`)); }
+  // waitForAction polls a VPS action until it is final (`success`, `error`,
+  // `cancelled`) and resolves with the last record. Like waitForJob it gives up
+  // after `timeoutMS`, marking the record `timedOut`, rather than poll forever.
+  async waitForAction(vmID, actionID, { intervalMS = 3000, timeoutMS = 300000 } = {}) {
+    const deadline = Date.now() + timeoutMS;
+    for (;;) {
+      const act = await this.getAction(vmID, actionID);
+      if (ACTION_FINAL.includes(act.state)) return act;
+      if (Date.now() + intervalMS > deadline) return { ...act, timedOut: true };
+      await this._sleep(intervalMS);
+    }
+  }
+  async listActions(vmID) { return (await this._listPaged(`/api/vps/v1/virtual-machines/${seg(vmID)}/actions`)).map(decodeActionRecord); }
 
   // ===== Firewalls =====
   async listFirewalls() { return (await this._listPaged('/api/vps/v1/firewall')).map(decodeFirewallGroup); }
-  async getFirewall(id) { return decodeSingle(await this._do('GET', `/api/vps/v1/firewall/${id}`), decodeFirewallGroup); }
+  async getFirewall(id) { return decodeSingle(await this._do('GET', `/api/vps/v1/firewall/${seg(id)}`), decodeFirewallGroup); }
   async createFirewall(name) { return decodeSingle(await this._do('POST', '/api/vps/v1/firewall', { name }), decodeFirewallGroup); }
-  deleteFirewall(id) { return this._do('DELETE', `/api/vps/v1/firewall/${id}`); }
-  async attachFirewall(firewallID, vmID) { return decodeAction(await this._do('POST', `/api/vps/v1/firewall/${firewallID}/activate/${vmID}`)); }
-  async detachFirewall(firewallID, vmID) { return decodeAction(await this._do('POST', `/api/vps/v1/firewall/${firewallID}/deactivate/${vmID}`)); }
+  deleteFirewall(id) { return this._do('DELETE', `/api/vps/v1/firewall/${seg(id)}`); }
+  async attachFirewall(firewallID, vmID) { return decodeAction(await this._do('POST', `/api/vps/v1/firewall/${seg(firewallID)}/activate/${seg(vmID)}`)); }
+  async detachFirewall(firewallID, vmID) { return decodeAction(await this._do('POST', `/api/vps/v1/firewall/${seg(firewallID)}/deactivate/${seg(vmID)}`)); }
   async createFirewallRule(firewallID, protocol, port, source, sourceDetail) {
     [protocol, source] = normalizeFirewallRule(protocol, source);
     const body = { protocol, port, source };
     if (sourceDetail) body.source_detail = sourceDetail;
-    return decodeSingle(await this._do('POST', `/api/vps/v1/firewall/${firewallID}/rules`, body), decodeFirewallRule);
+    return decodeSingle(await this._do('POST', `/api/vps/v1/firewall/${seg(firewallID)}/rules`, body), decodeFirewallRule);
   }
   async updateFirewallRule(firewallID, ruleID, protocol, port, source, sourceDetail) {
     [protocol, source] = normalizeFirewallRule(protocol, source);
     const body = { protocol, port, source };
     if (sourceDetail) body.source_detail = sourceDetail;
-    return decodeSingle(await this._do('PUT', `/api/vps/v1/firewall/${firewallID}/rules/${ruleID}`, body), decodeFirewallRule);
+    return decodeSingle(await this._do('PUT', `/api/vps/v1/firewall/${seg(firewallID)}/rules/${seg(ruleID)}`, body), decodeFirewallRule);
   }
-  deleteFirewallRule(firewallID, ruleID) { return this._do('DELETE', `/api/vps/v1/firewall/${firewallID}/rules/${ruleID}`); }
-  // syncFirewall re-pushes a group (is_synced=false) to a VM's live firewall.
-  async syncFirewall(firewallID, vmID) { return decodeAction(await this._do('POST', `/api/vps/v1/firewall/${firewallID}/sync/${vmID}`)); }
+  deleteFirewallRule(firewallID, ruleID) { return this._do('DELETE', `/api/vps/v1/firewall/${seg(firewallID)}/rules/${seg(ruleID)}`); }
+  // syncFirewall re-pushes a group (is_synced=false) to every VM it is assigned to.
+  syncFirewall(firewallID) { return this._do('POST', `/api/vps/v1/firewall/${seg(firewallID)}/sync`); }
 
-  // ===== Public keys =====
+  // ===== Public keys (account-level; deprecated by the API, no replacement) =====
   async listPublicKeys() { return (await this._listPaged('/api/vps/v1/public-keys')).map(decodePublicKey); }
   async createPublicKey(name, key) { return decodeSingle(await this._do('POST', '/api/vps/v1/public-keys', { name, key }), decodePublicKey); }
-  deletePublicKey(id) { return this._do('DELETE', `/api/vps/v1/public-keys/${id}`); }
-  async attachPublicKeys(vmID, ids) { return decodeAction(await this._do('POST', `/api/vps/v1/public-keys/attach/${vmID}`, { ids })); }
-  async listVMPublicKeys(vmID) { return extractItems(await this._do('GET', `/api/vps/v1/virtual-machines/${vmID}/public-keys`)).map(decodePublicKey); }
+  deletePublicKey(id) { return this._do('DELETE', `/api/vps/v1/public-keys/${seg(id)}`); }
+
+  // ===== Root SSH keys (per VM) =====
+  // `keys` are public keys in OpenSSH format; add/remove answer with the VM's
+  // resulting key list.
+  async listVMSSHKeys(vmID) { return extractItems(await this._do('GET', `/api/vps/v1/virtual-machines/${seg(vmID)}/ssh-keys`)).map(decodeSSHKey); }
+  async addVMSSHKeys(vmID, keys) { return extractItems(await this._do('POST', `/api/vps/v1/virtual-machines/${seg(vmID)}/ssh-keys`, { keys: cleanKeys(keys) })).map(decodeSSHKey); }
+  async removeVMSSHKeys(vmID, keys) { return extractItems(await this._do('DELETE', `/api/vps/v1/virtual-machines/${seg(vmID)}/ssh-keys`, { keys: cleanKeys(keys) })).map(decodeSSHKey); }
 
   // ===== Docker (per VM) =====
-  async listDockerProjects(vmID) { return extractItems(await this._do('GET', `/api/vps/v1/virtual-machines/${vmID}/docker`)).map(decodeDockerProject); }
-  async getDockerProject(vmID, name) { return decodeSingle(await this._do('GET', `/api/vps/v1/virtual-machines/${vmID}/docker/${name}`), decodeDockerProject); }
-  async listDockerContainers(vmID, name) { return extractItems(await this._do('GET', `/api/vps/v1/virtual-machines/${vmID}/docker/${name}/containers`)).map(decodeDockerContainer); }
-  async getDockerLogs(vmID, name) { return extractLogLines(await this._do('GET', `/api/vps/v1/virtual-machines/${vmID}/docker/${name}/logs`)); }
-  startDockerProject(vmID, name) { return this._do('POST', `/api/vps/v1/virtual-machines/${vmID}/docker/${name}/start`); }
-  stopDockerProject(vmID, name) { return this._do('POST', `/api/vps/v1/virtual-machines/${vmID}/docker/${name}/stop`); }
-  restartDockerProject(vmID, name) { return this._do('POST', `/api/vps/v1/virtual-machines/${vmID}/docker/${name}/restart`); }
-  updateDockerProject(vmID, name) { return this._do('POST', `/api/vps/v1/virtual-machines/${vmID}/docker/${name}/update`); }
-  downDockerProject(vmID, name) { return this._do('DELETE', `/api/vps/v1/virtual-machines/${vmID}/docker/${name}/down`); }
+  async listDockerProjects(vmID) { return extractItems(await this._do('GET', `/api/vps/v1/virtual-machines/${seg(vmID)}/docker`)).map(decodeDockerProject); }
+  async getDockerProject(vmID, name) { return decodeSingle(await this._do('GET', `/api/vps/v1/virtual-machines/${seg(vmID)}/docker/${seg(name)}`), decodeDockerProject); }
+  async listDockerContainers(vmID, name) { return extractItems(await this._do('GET', `/api/vps/v1/virtual-machines/${seg(vmID)}/docker/${seg(name)}/containers`)).map(decodeDockerContainer); }
+  async getDockerLogs(vmID, name) { return extractLogLines(await this._do('GET', `/api/vps/v1/virtual-machines/${seg(vmID)}/docker/${seg(name)}/logs`)); }
+  startDockerProject(vmID, name) { return this._do('POST', `/api/vps/v1/virtual-machines/${seg(vmID)}/docker/${seg(name)}/start`); }
+  stopDockerProject(vmID, name) { return this._do('POST', `/api/vps/v1/virtual-machines/${seg(vmID)}/docker/${seg(name)}/stop`); }
+  restartDockerProject(vmID, name) { return this._do('POST', `/api/vps/v1/virtual-machines/${seg(vmID)}/docker/${seg(name)}/restart`); }
+  updateDockerProject(vmID, name) { return this._do('POST', `/api/vps/v1/virtual-machines/${seg(vmID)}/docker/${seg(name)}/update`); }
+  downDockerProject(vmID, name) { return this._do('DELETE', `/api/vps/v1/virtual-machines/${seg(vmID)}/docker/${seg(name)}/down`); }
   // createDockerProject — content is the compose YAML; environment is optional.
   async createDockerProject(vmID, name, content, environment) {
     const body = { project_name: name, content };
     if (environment) body.environment = environment;
-    return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${vmID}/docker`, body));
+    return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${seg(vmID)}/docker`, body));
   }
 
   // ===== Post-install scripts =====
   async listPostInstallScripts() { return (await this._listPaged('/api/vps/v1/post-install-scripts')).map(decodePostInstallScript); }
-  async getPostInstallScript(id) { return decodeSingle(await this._do('GET', `/api/vps/v1/post-install-scripts/${id}`), decodePostInstallScript); }
+  async getPostInstallScript(id) { return decodeSingle(await this._do('GET', `/api/vps/v1/post-install-scripts/${seg(id)}`), decodePostInstallScript); }
   async createPostInstallScript(name, content) { return decodeSingle(await this._do('POST', '/api/vps/v1/post-install-scripts', { name, content }), decodePostInstallScript); }
-  async updatePostInstallScript(id, name, content) { return decodeSingle(await this._do('PUT', `/api/vps/v1/post-install-scripts/${id}`, { name, content }), decodePostInstallScript); }
-  deletePostInstallScript(id) { return this._do('DELETE', `/api/vps/v1/post-install-scripts/${id}`); }
+  async updatePostInstallScript(id, name, content) { return decodeSingle(await this._do('PUT', `/api/vps/v1/post-install-scripts/${seg(id)}`, { name, content }), decodePostInstallScript); }
+  deletePostInstallScript(id) { return this._do('DELETE', `/api/vps/v1/post-install-scripts/${seg(id)}`); }
 
   // ===== Malware scanner (Monarx) =====
   // getMonarx returns {installed:false} on 404 (agent not installed).
   async getMonarx(vmID) {
     let resp;
-    try { resp = await this._do('GET', `/api/vps/v1/virtual-machines/${vmID}/monarx`); }
+    try { resp = await this._do('GET', `/api/vps/v1/virtual-machines/${seg(vmID)}/monarx`); }
     catch (e) { if (e.status === 404) return { installed: false, raw: {} }; throw e; }
     const m = isObj(resp) && isObj(resp.data) ? resp.data : asObj(resp);
     return {
@@ -190,41 +257,43 @@ class HostingerClient {
       scanStartedAt: mapTimeStr(m, 'scan_started_at'), scanEndedAt: mapTimeStr(m, 'scan_ended_at'), raw: m,
     };
   }
-  async installMonarx(vmID) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${vmID}/monarx`)); }
-  async uninstallMonarx(vmID) { return decodeAction(await this._do('DELETE', `/api/vps/v1/virtual-machines/${vmID}/monarx`)); }
+  async installMonarx(vmID) { return decodeAction(await this._do('POST', `/api/vps/v1/virtual-machines/${seg(vmID)}/monarx`)); }
+  async uninstallMonarx(vmID) { return decodeAction(await this._do('DELETE', `/api/vps/v1/virtual-machines/${seg(vmID)}/monarx`)); }
 
   // ===== Billing =====
   async listSubscriptions() { return (await this._listPaged('/api/billing/v1/subscriptions')).map(decodeSubscription); }
-  enableAutoRenewal(subID) { return this._do('PATCH', `/api/billing/v1/subscriptions/${subID}/auto-renewal/enable`); }
-  disableAutoRenewal(subID) { return this._do('DELETE', `/api/billing/v1/subscriptions/${subID}/auto-renewal/disable`); }
+  enableAutoRenewal(subID) { return this._do('PATCH', `/api/billing/v1/subscriptions/${seg(subID)}/auto-renewal/enable`); }
+  disableAutoRenewal(subID) { return this._do('DELETE', `/api/billing/v1/subscriptions/${seg(subID)}/auto-renewal/disable`); }
   async listPaymentMethods() { return (await this._listPaged('/api/billing/v1/payment-methods')).map(decodePaymentMethod); }
-  setDefaultPaymentMethod(id) { return this._do('POST', `/api/billing/v1/payment-methods/${id}`); }
-  deletePaymentMethod(id) { return this._do('DELETE', `/api/billing/v1/payment-methods/${id}`); }
+  setDefaultPaymentMethod(id) { return this._do('POST', `/api/billing/v1/payment-methods/${seg(id)}`); }
+  deletePaymentMethod(id) { return this._do('DELETE', `/api/billing/v1/payment-methods/${seg(id)}`); }
   async listCatalog() { return (await this._listPaged('/api/billing/v1/catalog')).map(decodeCatalogItem); }
 
   // ===== DNS =====
-  async getDNSRecords(domain) { return extractItems(await this._do('GET', `/api/dns/v1/zones/${domain}`)).map(decodeDNSRecord); }
-  // updateDNSRecords: zone = [{name,type,ttl,records:[{content,isDisabled}]}]; overwrite replaces the whole zone.
-  updateDNSRecords(domain, zone, overwrite) { return this._do('PUT', `/api/dns/v1/zones/${domain}`, { overwrite: !!overwrite, zone: encodeZone(zone) }); }
+  async getDNSRecords(domain) { return extractItems(await this._do('GET', `/api/dns/v1/zones/${seg(domain)}`)).map(decodeDNSRecord); }
+  // updateDNSRecords: zone = [{name,type,ttl,records:[{content}]}]. `overwrite`
+  // replaces the records matching each given name+type (not the whole zone);
+  // without it TTLs are updated and the given records appended.
+  updateDNSRecords(domain, zone, overwrite) { return this._do('PUT', `/api/dns/v1/zones/${seg(domain)}`, { overwrite: !!overwrite, zone: encodeZone(zone) }); }
   // deleteDNSRecords: filters = [{name,type}]
-  deleteDNSRecords(domain, filters) { return this._do('DELETE', `/api/dns/v1/zones/${domain}`, { filters: (filters || []).map((r) => ({ name: r.name, type: r.type })) }); }
-  resetDNS(domain) { return this._do('POST', `/api/dns/v1/zones/${domain}/reset`); }
-  validateDNSRecords(domain, zone, overwrite) { return this._do('POST', `/api/dns/v1/zones/${domain}/validate`, { overwrite: !!overwrite, zone: encodeZone(zone) }); }
-  async listDNSSnapshots(domain) { return extractItems(await this._do('GET', `/api/dns/v1/snapshots/${domain}`)).map(decodeDNSSnapshot); }
-  restoreDNSSnapshot(domain, snapshotID) { return this._do('POST', `/api/dns/v1/snapshots/${domain}/${snapshotID}/restore`); }
+  deleteDNSRecords(domain, filters) { return this._do('DELETE', `/api/dns/v1/zones/${seg(domain)}`, { filters: (filters || []).map((r) => ({ name: r.name, type: r.type })) }); }
+  resetDNS(domain) { return this._do('POST', `/api/dns/v1/zones/${seg(domain)}/reset`); }
+  validateDNSRecords(domain, zone, overwrite) { return this._do('POST', `/api/dns/v1/zones/${seg(domain)}/validate`, { overwrite: !!overwrite, zone: encodeZone(zone) }); }
+  async listDNSSnapshots(domain) { return extractItems(await this._do('GET', `/api/dns/v1/snapshots/${seg(domain)}`)).map(decodeDNSSnapshot); }
+  restoreDNSSnapshot(domain, snapshotID) { return this._do('POST', `/api/dns/v1/snapshots/${seg(domain)}/${seg(snapshotID)}/restore`); }
 
   // ===== Domains =====
   async listDomains() { return (await this._listPaged('/api/domains/v1/portfolio')).map(decodeDomain); }
-  async getDomain(domain) { return decodeDomainDetail(await this._do('GET', `/api/domains/v1/portfolio/${domain}`)); }
-  enableDomainLock(domain) { return this._do('PUT', `/api/domains/v1/portfolio/${domain}/domain-lock`); }
-  disableDomainLock(domain) { return this._do('DELETE', `/api/domains/v1/portfolio/${domain}/domain-lock`); }
-  enableDomainPrivacy(domain) { return this._do('PUT', `/api/domains/v1/portfolio/${domain}/privacy-protection`); }
-  disableDomainPrivacy(domain) { return this._do('DELETE', `/api/domains/v1/portfolio/${domain}/privacy-protection`); }
+  async getDomain(domain) { return decodeDomainDetail(await this._do('GET', `/api/domains/v1/portfolio/${seg(domain)}`)); }
+  enableDomainLock(domain) { return this._do('PUT', `/api/domains/v1/portfolio/${seg(domain)}/domain-lock`); }
+  disableDomainLock(domain) { return this._do('DELETE', `/api/domains/v1/portfolio/${seg(domain)}/domain-lock`); }
+  enableDomainPrivacy(domain) { return this._do('PUT', `/api/domains/v1/portfolio/${seg(domain)}/privacy-protection`); }
+  disableDomainPrivacy(domain) { return this._do('DELETE', `/api/domains/v1/portfolio/${seg(domain)}/privacy-protection`); }
   updateDomainNameservers(domain, ns1, ns2, ns3, ns4) {
     const body = { ns1, ns2 };
     if (ns3) body.ns3 = ns3;
     if (ns4) body.ns4 = ns4;
-    return this._do('PUT', `/api/domains/v1/portfolio/${domain}/nameservers`, body);
+    return this._do('PUT', `/api/domains/v1/portfolio/${seg(domain)}/nameservers`, body);
   }
   async checkDomainAvailability(name, tlds, withAlternatives) {
     const body = { domain: name, tlds: tlds || [], with_alternatives: !!withAlternatives };
@@ -236,17 +305,17 @@ class HostingerClient {
 
   // ===== Reference =====
   async listTemplates() { return extractItems(await this._do('GET', '/api/vps/v1/templates')).map((it) => ({ id: mapInt(it, 'id'), name: mapStr(it, 'name'), description: mapStr(it, 'description'), documentation: mapStr(it, 'documentation'), raw: it })); }
-  async getTemplate(id) { const m = unwrapObj(await this._do('GET', `/api/vps/v1/templates/${id}`)); return { id: mapInt(m, 'id'), name: mapStr(m, 'name'), description: mapStr(m, 'description'), documentation: mapStr(m, 'documentation'), raw: m }; }
+  async getTemplate(id) { const m = unwrapObj(await this._do('GET', `/api/vps/v1/templates/${seg(id)}`)); return { id: mapInt(m, 'id'), name: mapStr(m, 'name'), description: mapStr(m, 'description'), documentation: mapStr(m, 'documentation'), raw: m }; }
   async listDataCenters() { return extractItems(await this._do('GET', '/api/vps/v1/data-centers')).map((it) => ({ id: mapInt(it, 'id'), name: mapStr(it, 'name'), city: mapStr(it, 'city'), location: mapStr(it, 'location'), continent: mapStr(it, 'continent'), raw: it })); }
 
   // listPaged walks ?page=N over a literal path. The page size is never
   // assumed — see collectPages.
   _listPaged(path) {
     const sep = path.includes('?') ? '&' : '?';
-    return collectPages((page) => this._do('GET', `${path}${sep}page=${page}`));
+    return collectPages((page) => this._do('GET', `${path}${sep}page=${page}`), 100, () => this._pace());
   }
 
-  // ===== catalogue-driven surface (all 378 documented operations) =====
+  // ===== catalogue-driven surface (every documented operation) =====
 
   // request runs any catalogued operation by client method name or OpenAPI
   // operationId. `params` is one flat object: path parameters, query
@@ -278,7 +347,21 @@ class HostingerClient {
       const args = { ...(params || {}), page };
       if (wantsPerPage) args.per_page = PAGE_SIZE;
       return this.requestRaw(key, args);
-    });
+    }, 100, () => this._pace());
+  }
+
+  // waitForJob polls a queued hosting operation (the `job_id` a `202 Accepted`
+  // answers with) until it is `succeeded` or `failed`, and resolves with the
+  // final job record. It gives up — resolving with the last record seen, marked
+  // `timedOut` — rather than polling forever.
+  async waitForJob(jobID, { intervalMS = 2000, timeoutMS = 180000 } = {}) {
+    const deadline = Date.now() + timeoutMS;
+    for (;;) {
+      const job = unwrapObj(await this._do('GET', `/api/hosting/v1/jobs/${seg(jobID)}`));
+      if (job.status === 'succeeded' || job.status === 'failed') return job;
+      if (Date.now() + intervalMS > deadline) return { ...job, timedOut: true };
+      await sleep(intervalMS);
+    }
   }
 }
 
@@ -289,11 +372,12 @@ class HostingerClient {
 // (`total` / `per_page`) when the API sends one, and otherwise by the size of
 // the first page — never by a hard-coded guess, which would silently drop
 // everything past the assumed page boundary.
-async function collectPages(fetchPage, maxPages = 100) {
+async function collectPages(fetchPage, maxPages = 100, pace) {
   let all = [];
   let observedSize = 0;
   let prevKey = '';
   for (let page = 1; page <= maxPages; page++) {
+    if (page > 1 && pace) await pace();
     const resp = await fetchPage(page);
     const items = extractItems(resp);
 
@@ -400,7 +484,30 @@ function buildRequest(op, params) {
     }
     if (!Object.keys(body).length && !(op.body.required && bodyFields.length)) body = undefined;
   }
+  // A GET cannot carry a body through fetch (and proxies drop one anyway). The
+  // one operation documented that way — the domain-verification lookup — gets
+  // its fields as bracketed query parameters instead, which the API reads from
+  // the same input bag.
+  if (body && (op.method === 'GET' || op.method === 'HEAD')) {
+    const extra = bracketQuery(body);
+    if (extra.length) path += (path.includes('?') ? '&' : '?') + extra.join('&');
+    body = undefined;
+  }
   return { path, body };
+}
+
+// bracketQuery serialises an object the way PHP/Laravel parse a query string:
+// `{ domains: ['a', 'b'], f: { x: 1 } }` → `domains[]=a&domains[]=b&f[x]=1`.
+function bracketQuery(value, prefix) {
+  const out = [];
+  const put = (key, v) => {
+    if (v === undefined || v === null) return;
+    if (Array.isArray(v)) for (const item of v) put(`${key}[]`, item);
+    else if (isObj(v)) for (const [k, x] of Object.entries(v)) put(`${key}[${k}]`, x);
+    else out.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(v))}`);
+  };
+  for (const [k, v] of Object.entries(value || {})) put(prefix ? `${prefix}[${k}]` : k, v);
+  return out;
 }
 
 // unwrapData strips the `{ data: … }` envelope the API wraps most payloads in.
@@ -425,6 +532,55 @@ for (const op of OPERATIONS) {
 
 // ============================ helpers ============================
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// seg encodes one path segment, so an id or domain can never reshape the URL.
+const seg = (v) => encodeURIComponent(String(v));
+const cleanKeys = (keys) => (Array.isArray(keys) ? keys : [keys]).map((k) => String(k || '').trim()).filter(Boolean);
+const headerOf = (resp, name) => (resp && resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get(name) || '' : '');
+
+// paceDelayMS says how long to wait before the next request of a page walk.
+// While more than a tenth of the per-minute budget (at least 5 calls) is left
+// there is no wait; below that the walk drops to the pace the limit sustains.
+// A reading older than the rate window says nothing about the present.
+function paceDelayMS(rate, now = Date.now()) {
+  if (!rate || !(rate.limit > 0) || now - rate.at > RATE_WINDOW_MS) return 0;
+  if (rate.remaining > Math.max(5, Math.floor(rate.limit / 10))) return 0;
+  return Math.ceil(RATE_WINDOW_MS / rate.limit);
+}
+
+// retryAfterMS reads a Retry-After header (seconds, or an HTTP date) into a
+// bounded delay; 0 means "use the default back-off".
+function retryAfterMS(value) {
+  if (!value) return 0;
+  const secs = Number(value);
+  const ms = Number.isFinite(secs) ? secs * 1000 : Date.parse(value) - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  return Math.min(ms, MAX_RETRY_AFTER_MS);
+}
+
+// apiError turns a failed response into an HError. Hostinger errors are JSON:
+// `{ message, correlation_id }`, plus an `errors` map (field → messages) on a
+// 422. Older responses used `error`; anything else is quoted as-is.
+function apiError(method, path, status, text, headerCorrelationID) {
+  let detail = String(text || '').trim().slice(0, 300);
+  let correlationId = headerCorrelationID || '';
+  let errors = null;
+  try {
+    const j = JSON.parse(text);
+    if (isObj(j)) {
+      const msg = typeof j.message === 'string' ? j.message : (typeof j.error === 'string' ? j.error : '');
+      if (msg) detail = msg;
+      if (typeof j.correlation_id === 'string' && j.correlation_id) correlationId = j.correlation_id;
+      if (isObj(j.errors)) {
+        errors = j.errors;
+        const fields = Object.entries(j.errors)
+          .map(([k, v]) => `${k}: ${(Array.isArray(v) ? v : [v]).join(' ')}`).join('; ');
+        if (fields) detail += ` [${fields.slice(0, 400)}]`;
+      }
+    }
+  } catch { /* not JSON — keep the raw text */ }
+  const tail = correlationId ? ` (correlation_id ${correlationId})` : '';
+  return new HError(`api ${method} ${path} => ${status}: ${detail}${tail}`, status, method, path, { correlationId, errors });
+}
 const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
 const asObj = (v) => (isObj(v) ? v : {});
 const unwrapObj = (resp) => (isObj(resp) && isObj(resp.data) ? resp.data : asObj(resp));
@@ -463,7 +619,7 @@ function vmSetupBody(s) {
 // encodeZone turns the JS zone shape into the API request payload.
 function encodeZone(zone) {
   return (zone || []).map((r) => {
-    const entry = { name: r.name, type: r.type, records: (r.records || []).map((v) => ({ content: v.content, is_disabled: !!v.isDisabled })) };
+    const entry = { name: r.name, type: r.type, records: (r.records || []).map((v) => ({ content: v.content })) };
     if (r.ttl > 0) entry.ttl = r.ttl;
     return entry;
   });
@@ -539,6 +695,7 @@ function decodeFirewallGroup(m) {
   return g;
 }
 function decodeFirewallRule(m) { return { id: mapInt(m, 'id'), action: mapStr(m, 'action'), protocol: mapStr(m, 'protocol'), port: mapStr(m, 'port'), source: mapStr(m, 'source'), sourceDetail: mapStr(m, 'source_detail'), raw: m }; }
+function decodeSSHKey(m) { return { key: mapStr(m, 'key'), type: mapStr(m, 'type'), name: mapStr(m, 'name'), raw: m }; }
 function decodePublicKey(m) { return { id: mapInt(m, 'id'), name: mapStr(m, 'name'), key: mapStr(m, 'key'), raw: m }; }
 function decodePostInstallScript(m) { return { id: mapInt(m, 'id'), name: mapStr(m, 'name'), content: mapStr(m, 'content'), createdAt: mapTimeStr(m, 'created_at'), updatedAt: mapTimeStr(m, 'updated_at'), raw: m }; }
 function decodeCatalogItem(m) {
@@ -589,44 +746,30 @@ function extractLogLines(resp) {
   return [];
 }
 
-// Metrics: reduce time-bucketed series to the latest sample of each.
-function latestSample(m, key) {
-  const sub = isObj(m) ? m[key] : null;
-  const usage = isObj(sub) ? sub.usage : null;
-  if (!isObj(usage)) return [0, 0];
-  let bestTS = 0, bestVal = 0;
-  for (const [kts, v] of Object.entries(usage)) {
-    const ts = parseInt(kts, 10) || 0;
-    if (ts < bestTS) continue;
-    bestTS = ts; bestVal = typeof v === 'number' ? v : 0;
-  }
-  return [bestTS, bestVal];
-}
-// allSamples returns the full time-ordered [{t: ISO, v}] series for m[key].usage.
-function allSamples(m, key) {
-  const sub = isObj(m) ? m[key] : null;
-  const usage = isObj(sub) ? sub.usage : null;
-  if (!isObj(usage)) return [];
-  return Object.entries(usage)
-    .map(([kts, v]) => ({ ts: parseInt(kts, 10) || 0, v: typeof v === 'number' ? v : 0 }))
-    .sort((a, b) => a.ts - b.ts)
-    .map((p) => ({ t: new Date(p.ts * 1000).toISOString(), v: p.v }));
-}
+// Metrics v2: `{ period, resolution, points: [{ timestamp, cpu_usage: {avg,min,max},
+// memory: {used_avg,used_max,total}, disk: {used_avg,used_max},
+// bandwidth: {in,out,total}, uptime (s), cpu_limit }] }`. Any field may be null.
 function decodeMetrics(m) {
-  const [cpuTS, cpu] = latestSample(m, 'cpu_usage');
-  const [, ram] = latestSample(m, 'ram_usage');
-  const [, disk] = latestSample(m, 'disk_space');
-  const [, inc] = latestSample(m, 'incoming_traffic');
-  const [, out] = latestSample(m, 'outgoing_traffic');
-  const [, up] = latestSample(m, 'uptime');
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const sub = (p, key, field) => (isObj(p[key]) ? num(p[key][field]) : 0);
+  const points = (Array.isArray(m.points) ? m.points : []).filter(isObj)
+    .filter((p) => typeof p.timestamp === 'number')
+    .sort((a, b) => a.timestamp - b.timestamp);
+  const series = (pick) => points.map((p) => ({ t: new Date(p.timestamp * 1000).toISOString(), v: pick(p) }));
+  const last = points[points.length - 1] || {};
   return {
-    cpuPercent: cpu, ramBytes: Math.trunc(ram), diskBytes: Math.trunc(disk),
-    incomingBytes: Math.trunc(inc), outgoingBytes: Math.trunc(out), uptimeMS: Math.trunc(up),
-    lastSampleAt: cpuTS > 0 ? new Date(cpuTS * 1000).toISOString() : '',
+    period: mapStr(m, 'period'), resolution: mapStr(m, 'resolution'), samples: points.length,
+    cpuPercent: sub(last, 'cpu_usage', 'avg'), cpuMaxPercent: sub(last, 'cpu_usage', 'max'),
+    cpuThrottledPercent: sub(last, 'cpu_usage_throttled', 'avg'), cpuLimitPercent: num(last.cpu_limit),
+    ramBytes: Math.trunc(sub(last, 'memory', 'used_avg')), ramTotalBytes: Math.trunc(sub(last, 'memory', 'total')),
+    diskBytes: Math.trunc(sub(last, 'disk', 'used_avg')),
+    incomingBytes: Math.trunc(sub(last, 'bandwidth', 'in')), outgoingBytes: Math.trunc(sub(last, 'bandwidth', 'out')),
+    uptimeMS: Math.trunc(num(last.uptime) * 1000),
+    lastSampleAt: last.timestamp ? new Date(last.timestamp * 1000).toISOString() : '',
     // full series for sparkline rendering
-    cpuSeries: allSamples(m, 'cpu_usage'), ramSeries: allSamples(m, 'ram_usage'),
-    diskSeries: allSamples(m, 'disk_space'),
-    netInSeries: allSamples(m, 'incoming_traffic'), netOutSeries: allSamples(m, 'outgoing_traffic'),
+    cpuSeries: series((p) => sub(p, 'cpu_usage', 'avg')), ramSeries: series((p) => sub(p, 'memory', 'used_avg')),
+    diskSeries: series((p) => sub(p, 'disk', 'used_avg')),
+    netInSeries: series((p) => sub(p, 'bandwidth', 'in')), netOutSeries: series((p) => sub(p, 'bandwidth', 'out')),
     raw: m,
   };
 }
@@ -634,4 +777,5 @@ function decodeMetrics(m) {
 module.exports = {
   HostingerClient, HError, DEFAULT_BASE, SPEC_VERSION, OPERATIONS,
   primaryIPv4ID, normalizeFirewallRule, buildRequest, unwrapData, extractItems, collectPages,
+  apiError, retryAfterMS, decodeMetrics, METRIC_PERIODS, paceDelayMS, ACTION_FINAL,
 };

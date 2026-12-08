@@ -3,7 +3,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 // Single generic dispatch surface — the Hostinger client carries every
-// documented API operation (378 of them) plus the hand-written VPS
+// documented API operation plus the hand-written VPS
 // conveniences, so the renderer calls them by name through one validated
 // channel and reads their signatures from the shared catalogue.
 

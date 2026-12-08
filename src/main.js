@@ -6,7 +6,7 @@ const { HostingerClient } = require('./hostinger-client');
 const { OPERATIONS, SPEC_VERSION } = require('./api-catalog');
 const { OpsLog } = require('./ops-log');
 const { ConfigStore } = require('./config');
-const { webURL } = require('./links');
+const { webURL, sshCommand } = require('./links');
 
 let cfg, client, win;
 
@@ -16,8 +16,15 @@ function createWindow() {
   win = new BrowserWindow({
     width: 1280, height: 820, minWidth: 980, minHeight: 620,
     title: 'Hostinger', backgroundColor: '#0f0a1e',
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false },
+    // The preload only needs contextBridge + ipcRenderer, both available to a
+    // sandboxed renderer — so the renderer gets no Node access at all.
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
+  // The window only ever shows the bundled UI. API responses are rendered as
+  // text, but nothing they contain may open a window or navigate this one;
+  // genuine links go through util:openExternal, which only accepts http(s).
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   // `--dev` opens devtools; either flag mirrors renderer diagnostics into the
   // terminal, so script errors are visible even when devtools are not.
@@ -83,10 +90,10 @@ ipcMain.handle('h:call', async (_evt, method, args) => {
   try {
     const data = await fn.apply(client, args);
     opsLog.record(method, args, 'ok');
-    return { ok: true, data };
+    return { ok: true, data, rate: client.rateLimit };
   } catch (e) {
     opsLog.record(method, args, 'ERROR: ' + e.message);
-    return { ok: false, error: e.message, status: e.status };
+    return { ok: false, error: e.message, status: e.status, rate: client.rateLimit };
   }
 });
 
@@ -103,12 +110,7 @@ ipcMain.handle('ops:list', async () => ({ ok: true, data: opsLog.list() }));
 
 ipcMain.handle('ssh:command', async (_e, vmID, host) => {
   const o = cfg.sshFor(vmID, host);
-  const parts = ['ssh'];
-  if (o.identity_file) parts.push('-i', o.identity_file);
-  if (o.port && o.port !== 22) parts.push('-p', String(o.port));
-  if (o.jump_host) parts.push('-J', o.jump_host);
-  parts.push(`${o.user || 'root'}@${host}`);
-  return { ok: true, data: parts.join(' ') };
+  return { ok: true, data: sshCommand(o, host) };
 });
 ipcMain.handle('util:openExternal', async (_e, url) => {
   const href = webURL(url);
